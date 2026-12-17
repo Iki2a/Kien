@@ -1,0 +1,6 @@
+/target/
+/captures/
+/captures-*/
+/build.log
+/test.log
+/release.log

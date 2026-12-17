@@ -1,0 +1,14 @@
+Kien third-party notices
+
+Velopack 1.2.161 - MIT
+https://github.com/velopack/velopack
+
+IPADIC dictionary (packaged via LibNMeCab.IpaDicBin 0.10.0) - NAIST / ICOT Free Software
+The dictionary's AUTHORS and COPYING accompany the files in IpaDic/.
+https://github.com/komutan/NMeCab
+
+Open-Meteo Weather & Air Quality API (runtime data when Widgets are enabled) - CC BY 4.0
+https://open-meteo.com/
+
+Rust crate dependency notices and licenses are generated into licenses/ during release builds.
+Copies of bundled third-party licenses are in ThirdParty/Licenses/.

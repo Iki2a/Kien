@@ -1,0 +1,84 @@
+name: Build and release Kien
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version, for example 0.2.0 (default: increment latest release)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kien-stable-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Prepare native Rust toolchain
+        shell: pwsh
+        run: rustup default stable-msvc
+      - name: Choose release version
+        id: version
+        shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          VPK_TOKEN: ${{ github.token }}
+        run: |
+          $latest = $null
+          if ($env:VPK_TOKEN) {
+            $headers = @{ Authorization = "Bearer $env:VPK_TOKEN"; 'User-Agent' = 'Kien-Release' }
+            $releases = Invoke-RestMethod "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases?per_page=100" -Headers $headers
+            $versions = @($releases | Where-Object { $_.tag_name -match '^v\d+\.\d+\.\d+$' } | ForEach-Object { [version]$_.tag_name.Substring(1) })
+            $latest = $versions | Sort-Object -Descending | Select-Object -First 1
+          }
+          $tagVersion = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)$') { $Matches[1] } else { '' }
+          $version = if ($env:REQUESTED_VERSION) { $env:REQUESTED_VERSION } elseif ($tagVersion) { $tagVersion } elseif (!$latest -or $latest -lt [version]'0.2.0') { '0.2.0' } else { "$($latest.Major).$($latest.Minor).$($latest.Build + 1)" }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Use a version such as 0.2.0' }
+          if ($latest -and [version]$version -le $latest) { throw 'The release version must be newer than existing releases and drafts' }
+          "value=$version" >> $env:GITHUB_OUTPUT
+      - name: Test installer destination routing
+        shell: pwsh
+        run: ./scripts/Test-InstallerWizard.ps1
+      - name: Test terminal install helper
+        shell: pwsh
+        run: ./Tests/CliInstaller.Tests.ps1
+      - name: Build installer and update packages
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
+        run: ./scripts/Build-Release.ps1 -Version $env:RELEASE_VERSION -DownloadPrevious
+      - name: Keep installer and feed as build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kien-${{ steps.version.outputs.value }}-win-x64
+          path: Releases/*
+          if-no-files-found: error
+      - name: Upload release (unsigned builds stay draft)
+        shell: pwsh
+        env:
+          VPK_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          $requiredSignatures = @('Releases/Kien-Setup.exe', 'artifacts/installer/Kien-Engine.exe', 'artifacts/publish-rust/Kien.exe')
+          $unsigned = @($requiredSignatures | Where-Object { (Get-AuthenticodeSignature -LiteralPath $_).Status -ne 'Valid' })
+          $publishArguments = @()
+          if ($unsigned.Count -eq 0) { $publishArguments += '--publish' }
+          else { Write-Warning 'Code signing is not ready. Uploading as a draft; this build will not be sent to users automatically.' }
+          dotnet tool run vpk upload github --repoUrl "https://github.com/$env:GITHUB_REPOSITORY" --outputDir Releases @publishArguments --tag "v$env:RELEASE_VERSION" --releaseName "Kien $env:RELEASE_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release upload failed' }

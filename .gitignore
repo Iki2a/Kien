@@ -1,0 +1,29 @@
+# Local SDK, downloaded dependencies, tooling, and generated output
+.dotnet/
+.dotnet-home/
+.nuget/
+.nuget-feed/
+.tools/
+.cli/
+dotnet-install.ps1
+.qa/
+qa/
+app/
+artifacts/
+Releases/
+**/bin/
+**/obj/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.log
+*.pdb
+# Credentials and signing material must stay local.
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key

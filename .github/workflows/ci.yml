@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Rust toolchain
+        shell: pwsh
+        run: |
+          rustup default stable-msvc
+          rustup component add rustfmt clippy
+      - name: Restore IPADIC dictionary
+        shell: pwsh
+        run: ./scripts/Restore-IpaDic.ps1
+      - name: Check Rust formatting
+        shell: pwsh
+        run: cargo fmt --manifest-path rust-prototype/Cargo.toml -- --check
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: cargo test --locked --manifest-path rust-prototype/Cargo.toml
+      - name: Test installer wizard and location validation
+        shell: pwsh
+        run: ./scripts/Test-InstallerWizard.ps1
+      - name: Test terminal install helper
+        shell: pwsh
+        run: ./Tests/CliInstaller.Tests.ps1
