@@ -1,5 +1,7 @@
 //! Native GPU surface: D3D11 -> DXGI premultiplied swap chain -> DirectComposition.
 //! Direct2D draws vectors and DirectWrite shapes the same Segoe UI font as WPF.
+pub(crate) mod desktop;
+mod lyric_icon;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -48,7 +50,60 @@ enum WindowVisual {
     Glass(windows::UI::Composition::Desktop::DesktopWindowTarget),
 }
 
+struct PlayerGlass {
+    visual: windows::UI::Composition::ContainerVisual,
+    swap: IDXGISwapChain1,
+    bitmap: ID2D1Bitmap1,
+    pending: Cell<bool>,
+}
+
+// All Kien surfaces on a UI thread use one driver device. Contexts, targets
+// and transforms stay independent. A weak cache releases it with the last window.
+struct GraphicsDevice {
+    device: ID3D11Device,
+    factory: ID2D1Factory1,
+    d2d: ID2D1Device,
+}
+impl GraphicsDevice {
+    unsafe fn acquire() -> Result<std::rc::Rc<Self>> {
+        use std::rc::{Rc, Weak};
+        thread_local! {
+            static OWNER: RefCell<Weak<GraphicsDevice>> = const { RefCell::new(Weak::new()) };
+        }
+        if let Some(shared) = OWNER.with(|slot| slot.borrow().upgrade()) {
+            if shared.device.GetDeviceRemovedReason().is_ok() {
+                return Ok(shared);
+            }
+        }
+        let mut device = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+        let device = device.unwrap();
+        let dxgi: IDXGIDevice = device.cast()?;
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let d2d = factory.CreateDevice(&dxgi)?;
+        let shared = Rc::new(Self {
+            device,
+            factory,
+            d2d,
+        });
+        OWNER.with(|slot| *slot.borrow_mut() = Rc::downgrade(&shared));
+        Ok(shared)
+    }
+}
 pub struct Gpu {
+    _device: std::rc::Rc<GraphicsDevice>,
+    player_glass: Option<PlayerGlass>,
+    pub(crate) desktop_font: bool,
     context: ID2D1DeviceContext,
     factory: ID2D1Factory1,
     write: IDWriteFactory,
@@ -59,7 +114,11 @@ pub struct Gpu {
     stroke: ID2D1StrokeStyle,
     formats: RefCell<HashMap<(u32, bool, bool, bool, bool), IDWriteTextFormat>>,
     layouts: RefCell<HashMap<(String, u32, bool, bool, u32, u32, bool), IDWriteTextLayout>>,
+    lyric_paths: RefCell<HashMap<crate::word_motion::Icon, ID2D1PathGeometry>>,
     images: RefCell<HashMap<usize, ID2D1Bitmap1>>,
+    glow_surface: RefCell<desktop::GlowSurface>,
+    liquid: RefCell<desktop::Liquid>,
+    lens_maps: RefCell<HashMap<(u32, u32), desktop::LensBuffers>>,
     frame_open: Cell<bool>,
     failure: RefCell<Option<String>>,
     capture: RefCell<Option<std::path::PathBuf>>,
@@ -68,6 +127,7 @@ pub struct Gpu {
     height: u32,
     page_transforms: RefCell<Vec<Matrix3x2>>,
     shelf_gradients: RefCell<Option<ShelfGradients>>,
+    sleeve_mask: RefCell<Option<ID2D1LinearGradientBrush>>,
     lyric_mask: RefCell<Option<ID2D1LinearGradientBrush>>,
     accent_gradients: RefCell<HashMap<(u32, u32), ID2D1LinearGradientBrush>>,
 }
@@ -89,24 +149,32 @@ impl Gpu {
         scale: f32,
         glass: bool,
     ) -> Result<Self> {
-        let mut device = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )?;
-        let device = device.unwrap();
+        Self::create(hwnd, width, height, scale, glass, None)
+    }
+    pub(crate) unsafe fn new_player(
+        hwnd: isize,
+        width: u32,
+        height: u32,
+        scale: f32,
+        panel: (f32, f32, f32),
+    ) -> Result<Self> {
+        Self::create(hwnd, width, height, scale, false, Some(panel))
+    }
+    unsafe fn create(
+        hwnd: isize,
+        width: u32,
+        height: u32,
+        scale: f32,
+        glass: bool,
+        panel: Option<(f32, f32, f32)>,
+    ) -> Result<Self> {
+        let shared = GraphicsDevice::acquire()?;
+        let device = &shared.device;
         let dxgi: IDXGIDevice = device.cast()?;
         let adapter = dxgi.GetAdapter()?;
         let factory: IDXGIFactory2 = adapter.GetParent()?;
         let swap = factory.CreateSwapChainForComposition(
-            &device,
+            device,
             &DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -125,9 +193,10 @@ impl Gpu {
             },
             None,
         )?;
-        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let d2d = factory.CreateDevice(&dxgi)?;
-        let context = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        let factory = shared.factory.clone();
+        let context = shared
+            .d2d
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
         let surface: IDXGISurface = swap.GetBuffer(0)?;
         let target = context.CreateBitmapFromDxgiSurface(
             &surface,
@@ -152,7 +221,34 @@ impl Gpu {
             M32: 0.,
         });
         context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let window = if glass {
+        let mut player_glass = None;
+        let window = if let Some((w, h, r)) = panel {
+            let factory: IDXGIFactory2 = adapter.GetParent()?;
+            let mut desc = swap.GetDesc1()?;
+            desc.Width = (w * scale).ceil() as u32;
+            desc.Height = (h * scale).ceil() as u32;
+            let controls = factory.CreateSwapChainForComposition(device, &desc, None)?;
+            let surface: IDXGISurface = controls.GetBuffer(0)?;
+            let bitmap = context.CreateBitmapFromDxgiSurface(
+                &surface,
+                Some(&D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: target.GetPixelFormat(),
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                }),
+            )?;
+            let (target, visual) =
+                crate::settings_ui::compose_backdrop(hwnd, &controls, Some((&swap, r * scale)))?;
+            player_glass = Some(PlayerGlass {
+                visual,
+                swap: controls,
+                bitmap,
+                pending: Cell::new(false),
+            });
+            WindowVisual::Glass(target)
+        } else if glass {
             WindowVisual::Glass(crate::settings_ui::create_window_backdrop(hwnd, &swap)?)
         } else {
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
@@ -179,6 +275,9 @@ impl Gpu {
             None,
         )?;
         Ok(Self {
+            _device: shared,
+            player_glass,
+            desktop_font: false,
             context,
             factory,
             write,
@@ -190,6 +289,10 @@ impl Gpu {
             formats: Default::default(),
             layouts: Default::default(),
             images: Default::default(),
+            lyric_paths: Default::default(),
+            glow_surface: Default::default(),
+            liquid: Default::default(),
+            lens_maps: Default::default(),
             frame_open: Cell::new(false),
             failure: Default::default(),
             capture: Default::default(),
@@ -198,6 +301,7 @@ impl Gpu {
             height,
             page_transforms: Default::default(),
             shelf_gradients: Default::default(),
+            sleeve_mask: Default::default(),
             lyric_mask: Default::default(),
             accent_gradients: Default::default(),
         })
@@ -278,6 +382,18 @@ impl Gpu {
         self.context.BeginDraw();
         self.context.Clear(Some(&color(0)));
     }
+    pub(crate) fn commit_backdrop(&self) -> Option<windows::Foundation::IAsyncAction> {
+        let WindowVisual::Glass(target) = &self.window else {
+            return None;
+        };
+        target
+            .Root()
+            .ok()?
+            .Compositor()
+            .ok()?
+            .RequestCommitAsync()
+            .ok()
+    }
     pub unsafe fn present(&self) {
         if !self.frame_open.replace(false) {
             return;
@@ -285,6 +401,15 @@ impl Gpu {
         if let Err(e) = self.context.EndDraw(None, None) {
             self.fail(e);
             return;
+        }
+        self.release_unused_effects();
+        if let Some(panel) = &self.player_glass {
+            if panel.pending.replace(false) {
+                if let Err(e) = panel.swap.Present(0, DXGI_PRESENT(0)).ok() {
+                    self.fail(e);
+                    return;
+                }
+            }
         }
         if let Some(path) = self.capture.borrow_mut().take() {
             if let Err(e) = self.save_frame(&path) {
@@ -377,9 +502,12 @@ impl Gpu {
         self.context.PopLayer();
     }
     pub unsafe fn begin_lyrics(&self, x: f32, y: f32, w: f32, h: f32) {
-        if self.lyric_mask.borrow().is_none() {
-            let rt: &ID2D1RenderTarget = &self.context;
-            let stops = [
+        self.vertical_mask(
+            &self.lyric_mask,
+            rect(x, y, w, h),
+            y,
+            y + h,
+            [
                 (0., 0x00ffffff),
                 (0.08, 0x1affffff),
                 (0.18, 0x80ffffff),
@@ -390,8 +518,30 @@ impl Gpu {
                 (0.82, 0x80ffffff),
                 (0.92, 0x1affffff),
                 (1., 0x00ffffff),
-            ]
-            .map(|(position, c)| D2D1_GRADIENT_STOP {
+            ],
+        );
+    }
+    pub(crate) unsafe fn begin_sleeve_fade(&self, x: f32, y: f32, side: f32, amount: f32) {
+        let pad = (1. - amount) * side * 0.1;
+        self.vertical_mask(
+            &self.sleeve_mask,
+            rect(x, y, side, side),
+            y - pad,
+            y + side + pad,
+            [(0., 0xffffffff), (0.85, 0xffffffff), (1., 0x00ffffff)],
+        );
+    }
+    unsafe fn vertical_mask<const N: usize>(
+        &self,
+        cache: &RefCell<Option<ID2D1LinearGradientBrush>>,
+        bounds: D2D_RECT_F,
+        y: f32,
+        end: f32,
+        colors: [(f32, u32); N],
+    ) {
+        if cache.borrow().is_none() {
+            let rt: &ID2D1RenderTarget = &self.context;
+            let stops = colors.map(|(position, c)| D2D1_GRADIENT_STOP {
                 position,
                 color: color(c),
             });
@@ -400,23 +550,26 @@ impl Gpu {
             {
                 if let Ok(brush) = rt.CreateLinearGradientBrush(
                     &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: pt(x, y),
-                        endPoint: pt(x, y + h),
+                        startPoint: pt(0., y),
+                        endPoint: pt(0., end),
                     },
                     None,
                     &stops,
                 ) {
-                    *self.lyric_mask.borrow_mut() = Some(brush);
+                    *cache.borrow_mut() = Some(brush);
                 }
             }
         }
-        let cached = self.lyric_mask.borrow();
+        let cached = cache.borrow();
         if let Some(brush) = cached.as_ref() {
-            brush.SetStartPoint(pt(x, y));
-            brush.SetEndPoint(pt(x, y + h));
+            brush.SetStartPoint(pt(0., y));
+            brush.SetEndPoint(pt(0., end));
         }
+        self.masked_layer(bounds, cached.as_ref());
+    }
+    unsafe fn masked_layer(&self, bounds: D2D_RECT_F, brush: Option<&ID2D1LinearGradientBrush>) {
         let mut layer = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: rect(x, y, w, h),
+            contentBounds: bounds,
             geometricMask: std::mem::ManuallyDrop::new(None),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2 {
@@ -428,7 +581,7 @@ impl Gpu {
                 M32: 0.,
             },
             opacity: 1.,
-            opacityBrush: std::mem::ManuallyDrop::new(cached.as_ref().and_then(|b| b.cast().ok())),
+            opacityBrush: std::mem::ManuallyDrop::new(brush.and_then(|b| b.cast().ok())),
             layerOptions: D2D1_LAYER_OPTIONS1_NONE,
         };
         self.context.PushLayer(&layer, None);
@@ -621,6 +774,18 @@ impl Gpu {
         }
         self.context.PopLayer();
     }
+    pub unsafe fn begin_panel(&self, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        let mask = self
+            .factory
+            .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                rect: rect(x, y, w, h),
+                radiusX: r,
+                radiusY: r,
+            })
+            .ok()
+            .and_then(|shape| shape.cast().ok());
+        self.layer(mask, 1.);
+    }
     pub unsafe fn begin_page(&self, opacity: f32, dx: f32, dy: f32, scale: f32, cx: f32, cy: f32) {
         let mut base = Matrix3x2::default();
         self.context.GetTransform(&mut base);
@@ -663,6 +828,16 @@ impl Gpu {
                 .DrawGeometry(&path, &self.brush, width, &self.stroke);
         }
     }
+    pub unsafe fn stroke_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: u32) {
+        self.brush.SetColor(&color(c));
+        let shape = D2D1_ROUNDED_RECT {
+            rect: rect(x, y, w, h),
+            radiusX: r,
+            radiusY: r,
+        };
+        self.context
+            .DrawRoundedRectangle(&shape, &self.brush, width, None);
+    }
     pub unsafe fn dashed_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) {
         let factory: &ID2D1Factory = &self.factory;
         let style = factory.CreateStrokeStyle(
@@ -691,6 +866,59 @@ impl Gpu {
             );
         }
     }
+    pub(crate) unsafe fn glass_rim(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        stroke: f32,
+        light: bool,
+    ) {
+        let shape = |inset: f32| D2D1_ROUNDED_RECT {
+            rect: rect(x + inset, y + inset, w - 2. * inset, h - 2. * inset),
+            radiusX: r - inset,
+            radiusY: r - inset,
+        };
+        let circle = w <= 2.1 * r;
+        let edge = shape(stroke * 0.55);
+        // Keep the center clear. Two opposed highlights taper along the rim
+        // and a wider reflection softens the transition into the glass.
+        let base = if light { 0x37172130 } else { 0x34c9e6ff };
+        self.brush.SetColor(&color(base));
+        self.context
+            .DrawRoundedRectangle(&edge, &self.brush, stroke * 0.85, None);
+        if let Some(wash) = self.horizontal_gradient(
+            x,
+            y,
+            w,
+            if circle { 0x26c4dcff } else { 0x14b7d6ff },
+            0x0affffff,
+        ) {
+            wash.SetEndPoint(pt(x + w, y + h));
+            self.context.FillRoundedRectangle(&shape(0.), &wash);
+        }
+        for sign in [1., -1.] {
+            let corner = r * 0.293;
+            let sx = x + w * 0.5 - sign * (w * 0.5 - corner);
+            let sy = y + h * 0.5 - sign * (h * 0.5 - corner);
+            let reach = if circle { w * 0.35 } else { h * 0.225 };
+            for (width, run, shine) in [(3.2, 1.7, 0x24c9e6ff), (1., 1., 0xf5ffffff)] {
+                if let Some(brush) =
+                    self.horizontal_gradient(sx, sy, reach, shine, shine & 0xffffff)
+                {
+                    brush.SetEndPoint(pt(sx + sign * reach * run, sy + sign * reach * run));
+                    self.context.DrawRoundedRectangle(
+                        &shape(width * stroke * 0.5),
+                        &brush,
+                        width * stroke,
+                        None,
+                    );
+                }
+            }
+        }
+    }
     pub unsafe fn rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) {
         if w <= 0. || h <= 0. {
             return;
@@ -705,10 +933,14 @@ impl Gpu {
             &self.brush,
         );
     }
-    pub unsafe fn gradient_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, from: u32, to: u32) {
-        if w <= 0. || h <= 0. {
-            return;
-        }
+    unsafe fn horizontal_gradient(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        from: u32,
+        to: u32,
+    ) -> Option<ID2D1LinearGradientBrush> {
         if !self.accent_gradients.borrow().contains_key(&(from, to)) {
             let stops = [
                 D2D1_GRADIENT_STOP {
@@ -743,13 +975,33 @@ impl Gpu {
         if let Some(brush) = self.accent_gradients.borrow().get(&(from, to)) {
             brush.SetStartPoint(pt(x, y));
             brush.SetEndPoint(pt(x + w, y));
+            return Some(brush.clone());
+        }
+        None
+    }
+    pub(crate) unsafe fn side_shade(&self, width: f32, height: f32, top: f32) {
+        if let Some(brush) = self.horizontal_gradient(0., top, width, 0x00000000, 0xb0000000) {
+            brush.SetEndPoint(pt(0., height));
+            self.context
+                .FillRectangle(&rect(0., top, width, height - top), &brush);
+        }
+    }
+    pub(crate) unsafe fn begin_cover_fade(&self, start: f32, end: f32, height: f32) {
+        let brush = self.horizontal_gradient(start, 0., end - start, 0xffffffff, 0x00ffffff);
+        self.masked_layer(rect(0., 0., end, height), brush.as_ref());
+    }
+    pub unsafe fn gradient_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, from: u32, to: u32) {
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        if let Some(brush) = self.horizontal_gradient(x, y, w, from, to) {
             self.context.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: rect(x, y, w, h),
                     radiusX: r.min(w / 2.).min(h / 2.),
                     radiusY: r.min(w / 2.).min(h / 2.),
                 },
-                brush,
+                &brush,
             );
         } else {
             self.rect(x, y, w, h, r, from);
@@ -966,6 +1218,8 @@ impl Gpu {
                 .CreateTextFormat(
                     if symbol {
                         w!("Segoe MDL2 Assets")
+                    } else if self.desktop_font && bold {
+                        w!("Segoe UI Variable Display")
                     } else {
                         w!("Segoe UI")
                     },
@@ -1069,6 +1323,123 @@ impl Gpu {
         let _ = layout.GetMetrics(&mut metrics);
         metrics.lineCount
     }
+    pub unsafe fn staged_word(
+        &self,
+        p: crate::word_motion::Pose<'_>,
+        cx: f32,
+        cy: f32,
+        height: f32,
+        lens: bool,
+        foreground: u32,
+    ) {
+        use crate::word_motion::bend;
+        // A fixed em keeps DirectWrite layouts reusable throughout the slide.
+        let Some(layout) = self.layout(p.text, 4096., 64., 40., true, true, false) else {
+            return;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_err() {
+            return;
+        }
+        let width = metrics.width / 40.;
+        let mut origin = -32.;
+        if self.desktop_font {
+            let mut info = [DWRITE_LINE_METRICS::default()];
+            let mut count = 0;
+            if layout.GetLineMetrics(Some(&mut info), &mut count).is_ok() {
+                origin = 0.36 * 40. - info[0].baseline - (64. - info[0].height) * 0.5;
+            }
+        }
+        let extra = if p.icon.is_some() { 0.66 } else { 0. };
+        let em = p.em.min(1.30 / (width + extra).max(0.01));
+        let limit = (0.76 - (width + extra) * em * 0.5).max(0.);
+        let center = p.x.clamp(-limit, limit);
+        let side = if p.after { 1. } else { -1. };
+        let x = center - side * extra * em * 0.5;
+        let px = em * height;
+        let ink = |opacity: f32| {
+            ((255. * opacity.clamp(0., 1.)).round() as u32) << 24 | (foreground & 0xffffff)
+        };
+        let mut base = Matrix3x2::default();
+        self.context.GetTransform(&mut base);
+        let half = em * (width * 0.5 + 0.24);
+        let strips = if lens {
+            // Keep strip boundaries attached to the same glyph positions during scaling.
+            ((width * 5. + 3.).ceil() as usize).clamp(6, 56)
+        } else {
+            1
+        };
+        let project = |u: f32, v: f32| if lens { bend(u, v) } else { (u, v) };
+        let edge = |i: usize| x + half * (2. * i as f32 / strips as f32 - 1.);
+        for i in 0..strips {
+            let l = edge(i);
+            let r = edge(i + 1);
+            let a = project(l, p.y);
+            let b = project(r, p.y);
+            let mid = (l + r) * 0.5;
+            let top = project(mid, p.y - em * 0.46);
+            let bottom = project(mid, p.y + em * 0.46);
+            let sx = (b.0 - a.0) / (r - l);
+            let sy = (bottom.1 - top.1) / (em * 0.92);
+            let slope = (b.1 - a.1) / (r - l) + p.angle;
+            let shear = -p.lean * sx - p.angle;
+            let dx = cx + height * (a.0 + (x - l) * sx);
+            let dy = cy + height * ((top.1 + bottom.1) * 0.5 + (x - mid) * slope);
+            if lens {
+                self.context.PushAxisAlignedClip(
+                    &rect(
+                        cx + a.0 * height,
+                        cy - height * 0.5,
+                        (b.0 - a.0) * height,
+                        height,
+                    ),
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
+            let transform = |skew: f32| Matrix3x2 {
+                M11: (sx * base.M11 + slope * base.M21) * px / 40.,
+                M12: (sx * base.M12 + slope * base.M22) * px / 40.,
+                M21: (skew * base.M11 + sy * base.M21) * px / 40.,
+                M22: (skew * base.M12 + sy * base.M22) * px / 40.,
+                M31: base.M31 + dx * base.M11 + dy * base.M21,
+                M32: base.M32 + dx * base.M12 + dy * base.M22,
+            };
+            if p.panel > 0. {
+                self.context.SetTransform(&transform(-p.angle));
+                self.rect(
+                    -20. * width - 3.6,
+                    -24.8,
+                    40. * width + 7.2,
+                    47.2,
+                    2.,
+                    ink(p.opacity * p.panel * 0.13),
+                );
+            }
+            self.context.SetTransform(&transform(shear));
+            self.brush.SetColor(&color(ink(p.opacity)));
+            self.context.DrawTextLayout(
+                pt(-2048., origin),
+                &layout,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_NO_SNAP,
+            );
+            self.context.SetTransform(&base);
+            if lens {
+                self.unclip();
+            }
+        }
+        if let Some(icon) = p.icon {
+            let (u, v) = project(center + side * (width * 0.5 + 0.10) * em, p.y);
+            let size = (px * 0.46 * 4.).round() / 4.;
+            self.lyric_icon(
+                icon,
+                cx + height * u,
+                cy + height * v,
+                size,
+                ink(p.opacity * 0.8),
+            );
+        }
+    }
     pub unsafe fn lyric_text(
         &self,
         text: &str,
@@ -1136,7 +1507,7 @@ impl Gpu {
                     break;
                 }
                 self.clip(range.left, range.top, width, range.height);
-                self.brush.SetColor(&color(0xfff8f8fa));
+                self.brush.SetColor(&color(color_value));
                 self.context.DrawTextLayout(
                     pt(x, y),
                     &layout,
@@ -1148,15 +1519,10 @@ impl Gpu {
             }
         }
     }
-    pub unsafe fn image(
+    pub(crate) unsafe fn cache_image(
         &self,
         key: usize,
         pixels: impl FnOnce() -> Option<(u32, u32, Vec<u8>)>,
-        x: f32,
-        y: f32,
-        size: f32,
-        contain: bool,
-        radius: f32,
     ) {
         if !self.images.borrow().contains_key(&key) {
             if let Some((w, h, p)) = pixels() {
@@ -1179,13 +1545,38 @@ impl Gpu {
                     },
                 ) {
                     let mut cache = self.images.borrow_mut();
-                    if cache.len() > 6 {
+                    if cache.len() >= 8 {
                         cache.clear();
                     }
                     cache.insert(key, b);
                 }
             }
         }
+    }
+    pub unsafe fn image(
+        &self,
+        key: usize,
+        pixels: impl FnOnce() -> Option<(u32, u32, Vec<u8>)>,
+        x: f32,
+        y: f32,
+        size: f32,
+        contain: bool,
+        radius: f32,
+    ) {
+        self.image_opacity(key, pixels, x, y, size, contain, radius, 1.);
+    }
+    pub(crate) unsafe fn image_opacity(
+        &self,
+        key: usize,
+        pixels: impl FnOnce() -> Option<(u32, u32, Vec<u8>)>,
+        x: f32,
+        y: f32,
+        size: f32,
+        contain: bool,
+        radius: f32,
+        opacity: f32,
+    ) {
+        self.cache_image(key, pixels);
         if let Some(b) = self.images.borrow().get(&key) {
             let radius = radius.clamp(0., size / 2.);
             let clipped = if radius > 0.01 {
@@ -1228,13 +1619,20 @@ impl Gpu {
             dc.DrawBitmap(
                 b,
                 Some(&destination),
-                1.,
+                opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 Some(&source),
             );
             if clipped {
                 self.context.PopLayer();
             }
+        }
+    }
+    pub(crate) fn move_image(&self, from: usize, to: usize) {
+        let mut images = self.images.borrow_mut();
+        images.remove(&to);
+        if let Some(bitmap) = images.remove(&from) {
+            images.insert(to, bitmap);
         }
     }
     pub fn remove_image(&self, key: usize) {

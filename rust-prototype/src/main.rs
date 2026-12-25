@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod desktop_lyrics;
 mod frame_clock;
 mod gpu;
 mod icons;
@@ -14,6 +15,7 @@ mod settings_ui;
 mod ui;
 mod updater;
 mod visual_effects;
+mod word_motion;
 
 fn main() {
     velopack::VelopackApp::build()

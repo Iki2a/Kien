@@ -1,6 +1,6 @@
 [package]
 name = "kien-rust"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 publish = false
 license = "GPL-3.0-only"
@@ -50,3 +50,6 @@ panic = "abort"
 [dev-dependencies]
 zip = { version = "8.6", default-features = false }
 sha2 = "0.11"
+
+[build-dependencies]
+windows = { version = "0.58", features = ["Win32_Graphics_Direct3D_Fxc"] }

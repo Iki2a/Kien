@@ -28,6 +28,99 @@ pub struct Line {
     pub roman: String,
     pub roman_words: Vec<Word>,
 }
+impl Line {
+    pub fn display(&self, roman: bool) -> (&str, &[Word]) {
+        if roman && !self.roman.is_empty() {
+            (&self.roman, &self.roman_words)
+        } else {
+            (&self.text, &self.words)
+        }
+    }
+}
+
+// Prepare once on delivery, keeping the source cache unchanged. An empty end
+// marker gives the karaoke renderer a duration for the last sung word.
+pub fn prepare_words(lines: &mut [Line], duration: f64) {
+    for i in 0..lines.len() {
+        let end = lines.get(i + 1).map_or(duration, |next| next.at);
+        let line = &mut lines[i];
+        for (text, words) in [
+            (&line.text, &mut line.words),
+            (&line.roman, &mut line.roman_words),
+        ] {
+            if text.trim().is_empty() {
+                continue;
+            }
+            let text = text.trim();
+            // Align by non-space bytes. TTML separators may live outside
+            // timed spans, and a span can cover a syllable or a phrase.
+            let mut source = String::new();
+            let mut times = Vec::new();
+            for word in words.iter() {
+                times.push((source.len(), word.at));
+                source.extend(word.text.split_whitespace());
+            }
+            let timed = source == text.split_whitespace().collect::<String>()
+                && words.windows(2).all(|w| w[0].at <= w[1].at);
+            let tokens: Vec<_> = text.split_whitespace().collect();
+            // Keep authored boundaries in scripts that don't use spaces.
+            if !timed || tokens.len() > 1 {
+                let mut anchors = vec![(0, line.at)];
+                let mut offset = 0;
+                let mut starts = Vec::new();
+                let mut rest = text;
+                for (i, token) in tokens.iter().enumerate() {
+                    starts.push(text.len() - rest.len());
+                    rest = rest[token.len()..].trim_start();
+                    if timed {
+                        if let Some(&(_, at)) = times
+                            .get(times.partition_point(|(start, _)| *start < offset))
+                            .filter(|(start, _)| *start == offset)
+                        {
+                            if i == 0 {
+                                anchors.clear();
+                            }
+                            anchors.push((i, at));
+                        }
+                    }
+                    offset += token.len();
+                }
+                let (index, at) = *anchors.last().unwrap();
+                let finish = if end > at {
+                    end
+                } else {
+                    at + 0.45 * (tokens.len() - index) as f64
+                };
+                anchors.push((tokens.len(), finish));
+                starts.push(text.len());
+                words.clear();
+                for pair in anchors.windows(2) {
+                    let (a, from) = pair[0];
+                    let (b, to) = pair[1];
+                    for j in a..b {
+                        words.push(Word {
+                            at: from + (to - from) * (j - a) as f64 / (b - a) as f64,
+                            text: text[starts[j]..starts[j + 1]].into(),
+                        });
+                    }
+                }
+            }
+            let last = words.last().unwrap();
+            if !last.text.is_empty() {
+                let at = if end > last.at {
+                    end.min(last.at + 0.65)
+                } else {
+                    last.at + 0.45
+                };
+                words.push(Word {
+                    at,
+                    text: String::new(),
+                });
+            }
+        }
+    }
+}
+
 pub fn time(value: &str) -> Option<f64> {
     let s = value.trim();
     if let Some(v) = s.strip_suffix("ms") {
@@ -221,10 +314,9 @@ fn words(root: roxmltree::Node) -> Vec<Word> {
     }
     if out
         .iter()
-        .map(|w| w.text.as_str())
+        .flat_map(|w| w.text.split_whitespace())
         .collect::<String>()
-        .trim()
-        != text(root).trim()
+        != text(root).split_whitespace().collect::<String>()
     {
         out.clear()
     }
@@ -362,7 +454,7 @@ pub fn lyricsfile(source: &str) -> Vec<Line> {
     sort(&mut lines);
     lines
 }
-fn normalize(s: &str) -> String {
+pub(crate) fn normalize(s: &str) -> String {
     s.nfd()
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c) && c.is_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -619,6 +711,27 @@ impl Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lyric_window_tracks_boundaries_and_romanization() {
+        let mut lines = lrc("[00:01.00]one  two\n[00:03.00]<00:03.00>three <00:03.20>four");
+        lines[1].roman = "san shi".into();
+        prepare_words(&mut lines, 5.);
+        assert_eq!(lines[0].words[1].at, 2.);
+        assert_eq!(lines[1].words[1].at, 3.2);
+        assert_eq!(lines[1].display(true).1[1].at, 4.);
+        assert_eq!(lines[0].words[0].text, "one  ");
+        assert!(lines[1].words.last().unwrap().text.is_empty());
+    }
+
+    #[test]
+    fn timed_syllables_and_phrases_display_whole_words() {
+        let mut lines = lrc("[00:01.00]<00:01.00>sil<00:01.20>ver <00:02.00>clouds drift");
+        prepare_words(&mut lines, 4.);
+        assert_eq!(lines[0].words[0].text, "silver ");
+        assert_eq!(lines[0].words[1].at, 2.);
+        assert_eq!(lines[0].words[2].at, 3.);
+    }
+
     #[test]
     fn parses_multiple_lrc_tags() {
         let l = lrc("[00:01.20][00:03.00]hello");

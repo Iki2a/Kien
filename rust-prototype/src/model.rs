@@ -362,6 +362,36 @@ impl Todo {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DesktopStyle {
+    #[default]
+    #[serde(alias = "Terminal")]
+    Lines,
+    BigWords,
+    Lens,
+    Stars,
+    Rush,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopLyrics {
+    pub glow: bool,
+    pub reduce_star_motion: bool,
+    // Session only. Ignore saved opt-ins from earlier builds as well.
+    #[serde(skip)]
+    pub enabled: bool,
+    pub style: DesktopStyle,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LyricMode {
+    #[default]
+    Static,
+    Lines,
+    BigWords,
+    Lens,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -394,6 +424,8 @@ pub struct Settings {
     #[serde(default)]
     pub widget_order_v1: bool,
     pub romanized_lyrics: bool,
+    pub lyric_mode: LyricMode,
+    pub desktop_lyrics: DesktopLyrics,
 }
 fn deserialize_page_order<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -450,6 +482,8 @@ impl Default for Settings {
             startup_defaults_v2: true,
             widget_order_v1: true,
             romanized_lyrics: false,
+            lyric_mode: LyricMode::default(),
+            desktop_lyrics: DesktopLyrics::default(),
         }
     }
 }
@@ -654,6 +688,10 @@ impl Default for Media {
     }
 }
 impl Media {
+    pub fn supports_desktop_lyrics(&self) -> bool {
+        self.available && !self.video
+    }
+
     pub fn current_position(&self) -> f64 {
         (self.position
             + if self.playing {
@@ -1074,6 +1112,18 @@ pub enum Event {
 mod tests {
     use super::*;
     #[test]
+    fn desktop_lyrics_follow_media_kind_even_when_paused() {
+        let mut media = Media::default();
+        assert!(!media.supports_desktop_lyrics());
+        media.available = true;
+        assert!(media.supports_desktop_lyrics());
+        media.playing = true;
+        media.video = true;
+        assert!(!media.supports_desktop_lyrics());
+        media.video = false;
+        assert!(media.supports_desktop_lyrics());
+    }
+    #[test]
     fn old_three_page_order_appends_new_pages_without_reordering_existing_pages() {
         let mut settings: Settings =
             serde_json::from_str(r#"{"page_order":["Shelf","Music","Timer"],"status_ring":false}"#)
@@ -1286,13 +1336,54 @@ mod tests {
         assert_eq!(settings.notch_scale(1.25, 0.8), 1.);
     }
     #[test]
+    fn desktop_lyrics_are_opt_in_and_independent() {
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!s.desktop_lyrics.enabled);
+        for (old, bg) in [("Code", "Album"), ("Mix", "Black"), ("Console", "White")] {
+            let raw = serde_json::json!({"enabled":true,"style":"Terminal","terminal":old,"background":bg});
+            let saved: DesktopLyrics = serde_json::from_value(raw).unwrap();
+            assert!(!saved.enabled);
+            assert!(!saved.glow);
+            assert_eq!(saved.style, DesktopStyle::Lines);
+            assert!(serde_json::to_value(saved)
+                .unwrap()
+                .get("background")
+                .is_none());
+            assert!(serde_json::to_value(saved)
+                .unwrap()
+                .get("terminal")
+                .is_none());
+        }
+        s.desktop_lyrics = DesktopLyrics {
+            glow: true,
+            enabled: true,
+            style: DesktopStyle::Stars,
+            reduce_star_motion: true,
+        };
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(serde_json::to_value(&s).unwrap()["desktop_lyrics"]
+            .get("enabled")
+            .is_none());
+        assert_eq!(
+            restored.desktop_lyrics,
+            DesktopLyrics {
+                enabled: false,
+                ..s.desktop_lyrics
+            }
+        );
+        assert_eq!(restored.lyric_mode, LyricMode::Static);
+    }
+    #[test]
     fn romanization_preference_persists_and_old_settings_still_load() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(!settings.romanized_lyrics);
+        assert_eq!(settings.lyric_mode, LyricMode::Static);
+        settings.lyric_mode = LyricMode::Lens;
         settings.romanized_lyrics = true;
         let saved = serde_json::to_vec(&settings).unwrap();
         let restored: Settings = serde_json::from_slice(&saved).unwrap();
         assert!(restored.romanized_lyrics);
+        assert_eq!(restored.lyric_mode, LyricMode::Lens);
     }
     #[test]
     fn paused_timer_stays_fixed() {

@@ -3,8 +3,8 @@
 use crate::{
     icons::{self, Icon},
     model::{
-        AppearanceSettings, HudKind, HudSettings, NotchStyle, OpenMode, Phase, RingMode, Settings,
-        Tab, TodoTask, WidgetKind, WidgetSettings,
+        AppearanceSettings, DesktopLyrics, DesktopStyle, HudKind, HudSettings, LyricMode,
+        NotchStyle, OpenMode, Phase, RingMode, Settings, Tab, TodoTask, WidgetKind, WidgetSettings,
     },
     native::*,
     render::Canvas,
@@ -92,6 +92,18 @@ pub enum Command {
     WidgetClock1Next = 69,
     WidgetClock2Prev = 70,
     WidgetClock2Next = 71,
+    LyricsStatic = 72,
+    LyricsLines = 73,
+    LyricsBigWords = 74,
+    LyricsLens = 75,
+    DesktopEnabled = 76,
+    DesktopLines = 80,
+    DesktopBigWords = 81,
+    DesktopLens = 82,
+    DesktopStars = 84,
+    DesktopRush = 90,
+    ReduceStarMotion = 88,
+    DesktopGlow = 89,
 }
 impl Command {
     pub fn parse(value: usize) -> Option<Self> {
@@ -160,6 +172,18 @@ impl Command {
             69 => Self::WidgetClock1Next,
             70 => Self::WidgetClock2Prev,
             71 => Self::WidgetClock2Next,
+            72 => Self::LyricsStatic,
+            73 => Self::LyricsLines,
+            74 => Self::LyricsBigWords,
+            75 => Self::LyricsLens,
+            76 => Self::DesktopEnabled,
+            80 => Self::DesktopLines,
+            81 => Self::DesktopBigWords,
+            82 => Self::DesktopLens,
+            84 => Self::DesktopStars,
+            90 => Self::DesktopRush,
+            88 => Self::ReduceStarMotion,
+            89 => Self::DesktopGlow,
             _ => return None,
         })
     }
@@ -198,6 +222,8 @@ pub struct Snapshot {
     page_order: Vec<Tab>,
     clipboard_text_limit: usize,
     roman: bool,
+    lyric_mode: LyricMode,
+    desktop: DesktopLyrics,
     minutes: u32,
     focus_minutes: u32,
     short_break_minutes: u32,
@@ -232,6 +258,8 @@ impl From<&Settings> for Snapshot {
             page_order: s.page_order.clone(),
             clipboard_text_limit: s.clipboard_text_limit,
             roman: s.romanized_lyrics,
+            lyric_mode: s.lyric_mode,
+            desktop: s.desktop_lyrics,
             minutes: s.timer.minutes,
             focus_minutes: s.timer.focus_minutes,
             short_break_minutes: s.timer.short_break_minutes,
@@ -248,6 +276,7 @@ enum Section {
     StatusRing,
     Appearance,
     Music,
+    Desktop,
     PageOrder,
     Pomodoro,
     Shelf,
@@ -263,6 +292,7 @@ impl Section {
             Self::StatusRing => "Status ring",
             Self::Appearance => "Appearance",
             Self::Music => "Music and lyrics",
+            Self::Desktop => "Desktop Lyrics",
             Self::PageOrder => "Page order",
             Self::Pomodoro => "Pomodoro",
             Self::Shelf => "Shelf",
@@ -282,6 +312,7 @@ unsafe fn sidebar_icon(canvas: &Canvas, section: Section, x: f32, y: f32) {
         Section::StatusRing => 0xff2bc854,
         Section::Appearance => 0xff444448,
         Section::Music => 0xffff2d55,
+        Section::Desktop => 0xff7263e8,
         Section::PageOrder => 0xff64748b,
         Section::Pomodoro => 0xff7955f6,
         Section::Shelf => 0xffffbd22,
@@ -325,6 +356,14 @@ unsafe fn sidebar_icon(canvas: &Canvas, section: Section, x: f32, y: f32) {
                 (x + 10. + a.cos() * 4.5, y + 10. + a.sin() * 4.5)
             }));
             canvas.polygon(&half, white);
+        }
+        Section::Desktop => {
+            canvas.rect(x + 2.8, y + 4., 14.4, 10., 1.8, white);
+            canvas.rect(x + 4.1, y + 5.3, 11.8, 7.4, 0.7, tile);
+            canvas.rect(x + 6.4, y + 15., 7.2, 1.3, 0.6, white);
+            for (u, h) in [(6., 2.), (8., 4.), (10., 6.), (12., 3.)] {
+                canvas.rect(x + u, y + 9. - h / 2., 1.2, h, 0.55, white);
+            }
         }
         Section::Music => {
             canvas.polygon(
@@ -386,6 +425,7 @@ enum Action {
     Minimize,
     Zoom,
     Section(Section),
+    PreviewAlbum,
     DragPage(Tab),
     Command(Command),
     TodoEdit(u64),
@@ -420,8 +460,10 @@ struct Window {
     owner: Hwnd,
     hwnd: Hwnd,
     canvas: Canvas,
+    desktop_preview: crate::desktop_lyrics::Preview,
     backdrop: bool,
     glass_backdrop: bool,
+    opening: Option<(windows::Foundation::IAsyncAction, Instant)>,
     composited: bool,
     scale: f32,
     width: f32,
@@ -823,7 +865,7 @@ impl Window {
                     Section::Todo,
                 ],
             ),
-            ("SYSTEM", &[Section::Hud, Section::About]),
+            ("SYSTEM", &[Section::Desktop, Section::Hud, Section::About]),
         ];
         let mut y = 63.;
         for &(heading, sections) in groups {
@@ -1174,6 +1216,114 @@ impl Window {
                     s.roman,
                     Command::Roman,
                 );
+                self.label("Preview", 260.);
+                self.motion_active = true;
+                self.lyric_preview(s.lyric_mode, self.started.elapsed().as_secs_f64());
+                self.rule(412.);
+                self.picker(
+                    412.,
+                    "Lyric mode",
+                    300.,
+                    &[
+                        (
+                            "Static",
+                            s.lyric_mode == LyricMode::Static,
+                            Command::LyricsStatic,
+                        ),
+                        (
+                            "Lines",
+                            s.lyric_mode == LyricMode::Lines,
+                            Command::LyricsLines,
+                        ),
+                        (
+                            "Big Words",
+                            s.lyric_mode == LyricMode::BigWords,
+                            Command::LyricsBigWords,
+                        ),
+                        ("Lens", s.lyric_mode == LyricMode::Lens, Command::LyricsLens),
+                    ],
+                );
+            }
+            Section::Desktop => {
+                self.label("Preview", 126.);
+                self.motion_active = true;
+                let stars = s.desktop.style == DesktopStyle::Stars;
+                let width = (self.width - 258.).min(432.);
+                let rows = 170. + width * 9. / 16.;
+                let x = 224. + (self.width - 256. - width) / 2.;
+                self.desktop_preview.show(
+                    &self.canvas,
+                    s.desktop,
+                    x,
+                    154.,
+                    width,
+                    self.started.elapsed().as_secs_f64(),
+                );
+                if let Some((ax, ay, side)) = self.desktop_preview.target() {
+                    let scale = width / 1600.;
+                    self.hits.push(Hit {
+                        x: x + ax * scale,
+                        y: 154. + ay * scale,
+                        w: side * scale,
+                        h: side * scale,
+                        action: Action::PreviewAlbum,
+                    });
+                }
+                self.switch_row(
+                    rows,
+                    "Show lyrics on desktop",
+                    "Click the album cover to switch between the player and lyrics",
+                    s.desktop.enabled,
+                    Command::DesktopEnabled,
+                );
+                self.switch_row(
+                    rows + 48.,
+                    "Glow",
+                    "Move soft light around the screen edges during playback",
+                    s.desktop.glow,
+                    Command::DesktopGlow,
+                );
+                self.picker(
+                    rows + 96.,
+                    "Desktop mode",
+                    344.,
+                    &[
+                        (
+                            "Lines",
+                            s.desktop.style == DesktopStyle::Lines,
+                            Command::DesktopLines,
+                        ),
+                        (
+                            "Big Words",
+                            s.desktop.style == DesktopStyle::BigWords,
+                            Command::DesktopBigWords,
+                        ),
+                        (
+                            "Lens",
+                            s.desktop.style == DesktopStyle::Lens,
+                            Command::DesktopLens,
+                        ),
+                        (
+                            "Stars",
+                            s.desktop.style == DesktopStyle::Stars,
+                            Command::DesktopStars,
+                        ),
+                        (
+                            "Rush",
+                            s.desktop.style == DesktopStyle::Rush,
+                            Command::DesktopRush,
+                        ),
+                    ],
+                );
+                if stars {
+                    self.switch_row(
+                        rows + 144.,
+                        "Reduce motion",
+                        "Keep stars steady and remove flashes",
+                        s.desktop.reduce_star_motion,
+                        Command::ReduceStarMotion,
+                    );
+                }
             }
             Section::Pomodoro => {
                 self.label("Notch page", 126.);
@@ -1929,6 +2079,67 @@ impl Window {
             }
         }
     }
+    unsafe fn lyric_preview(&self, mode: LyricMode, elapsed: f64) {
+        // Pad the loop with adjacent lines so the first and last frames agree.
+        static SAMPLE: std::sync::OnceLock<Vec<crate::lyrics::Line>> = std::sync::OnceLock::new();
+        let lines = SAMPLE.get_or_init(|| {
+            let mut lines = crate::lyrics::lrc(
+                "[00:00.00]The city wakes\n[00:03.00]We follow silver clouds\n[00:06.00]Across the morning sky\n[00:09.00]The rain fades away\n[00:12.00]The city wakes\n[00:15.00]We follow silver clouds"
+            );
+            crate::lyrics::prepare_words(&mut lines,18.);
+            lines
+        });
+        let pos = 3. + (elapsed + 1.55) % 12.;
+        let c = &self.canvas;
+        let width = 300.;
+        let left = (224. + self.width - 32. - width) / 2.;
+        let cy = 346.;
+        if matches!(mode, LyricMode::Lens | LyricMode::BigWords) {
+            c.word_lyrics(
+                lines,
+                false,
+                pos,
+                true,
+                mode == LyricMode::Lens,
+                left,
+                cy,
+                width,
+            );
+        } else {
+            let active = lines.partition_point(|l| l.at <= pos) - 1;
+            let age = ((pos - lines[active].at) / 0.32).min(1.) as f32;
+            let visual = active as f32 - (1. - age).powi(3);
+            c.begin_lyrics(left, cy - 57.5, width, 115.);
+            for (i, line) in lines.iter().enumerate() {
+                let offset = i as f32 - visual;
+                if offset.abs() >= 1.5 {
+                    continue;
+                }
+                let emphasis = (1. - offset.abs()).max(0.);
+                let words = if mode == LyricMode::Lines && i == active {
+                    line.words.as_slice()
+                } else {
+                    &[]
+                };
+                let alpha = (0.65 + 0.35 * emphasis) * ((1.5 - offset.abs()) * 2.).min(1.);
+                let size = 12. + 4. * emphasis;
+                let inset = (width - c.measure_text(&line.text, size, true)).max(0.) / 2.;
+                c.lyric_text(
+                    &line.text,
+                    words,
+                    pos,
+                    left + inset,
+                    cy + offset * 27. - 13.,
+                    width - inset,
+                    26.,
+                    size,
+                    (((alpha * 255.) as u32) << 24) | 0xffffff,
+                );
+            }
+            c.end_lyrics();
+        }
+    }
+
     unsafe fn render_status_ring(&mut self) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum RingPreview {
@@ -2507,8 +2718,16 @@ impl Window {
                     0,
                 );
             }
+            Action::PreviewAlbum => {
+                self.desktop_preview.toggle();
+                self.started = Instant::now();
+            }
             Action::Section(s) => {
                 self.section = s;
+                if s == Section::Desktop {
+                    self.desktop_preview.reset();
+                    self.started = Instant::now();
+                }
                 self.focus = None;
             }
             Action::DragPage(_) => {}
@@ -2579,6 +2798,11 @@ pub unsafe fn sync(hwnd: Hwnd, settings: &Settings) {
                 if data.drag_page.is_none() {
                     data.preview_order = snapshot.page_order.clone();
                 }
+                if data.section == Section::Desktop
+                    && data.snapshot.desktop.style != snapshot.desktop.style
+                {
+                    data.started = Instant::now() - std::time::Duration::from_millis(3250);
+                }
                 data.snapshot = snapshot;
                 let _ = InvalidateRect(HWND(hwnd as _), None, false);
             }
@@ -2645,7 +2869,7 @@ impl windows::Win32::System::WinRT::Graphics::Direct2D::IGraphicsEffectD2D1Inter
     ) -> windows::core::Result<windows::Foundation::IPropertyValue> {
         use windows::core::Interface;
         match index {
-            0 => windows::Foundation::PropertyValue::CreateSingle(28.)?.cast(),
+            0 => windows::Foundation::PropertyValue::CreateSingle(BACKDROP_BLUR)?.cast(),
             1 | 2 => windows::Foundation::PropertyValue::CreateUInt32(1)?.cast(),
             _ => Err(windows::core::Error::from_hresult(windows::core::HRESULT(
                 0x80070057u32 as i32,
@@ -2695,20 +2919,56 @@ pub(crate) unsafe fn create_window_backdrop(
     hwnd: Hwnd,
     swap: &windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
 ) -> windows::core::Result<windows::UI::Composition::Desktop::DesktopWindowTarget> {
+    Ok(compose_backdrop(hwnd, swap, None)?.0)
+}
+
+pub(crate) const BACKDROP_BLUR: f32 = 28.;
+
+// Settings fills its window. Desktop Lyrics puts the same glass and controls
+// over its own wallpaper visual, keeping Explorer outside the sampled stack.
+pub(crate) unsafe fn compose_backdrop(
+    hwnd: Hwnd,
+    swap: &windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    wallpaper: Option<(&windows::Win32::Graphics::Dxgi::IDXGISwapChain1, f32)>,
+) -> windows::core::Result<(
+    windows::UI::Composition::Desktop::DesktopWindowTarget,
+    windows::UI::Composition::ContainerVisual,
+)> {
     use windows::{
         core::Interface,
         Foundation::Numerics::Vector2,
         Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop},
     };
-
     let compositor = create_backdrop_compositor()?;
-    let interop: ICompositorDesktopInterop = compositor.cast()?;
-    let target = interop.CreateDesktopWindowTarget(HWND(hwnd as _), true)?;
     let root = compositor.CreateContainerVisual()?;
     let fill = Vector2 { X: 1., Y: 1. };
     root.SetRelativeSizeAdjustment(fill)?;
+    let surface_interop: ICompositorInterop = compositor.cast()?;
+    let layer=|chain:&windows::Win32::Graphics::Dxgi::IDXGISwapChain1| -> windows::core::Result<windows::UI::Composition::SpriteVisual>{
+        let surface=surface_interop.CreateCompositionSurfaceForSwapChain(chain)?;
+        let sprite=compositor.CreateSpriteVisual()?;
+        sprite.SetRelativeSizeAdjustment(fill)?;
+        sprite.SetBrush(&compositor.CreateSurfaceBrushWithSurface(&surface)?)?;
+        Ok(sprite)
+    };
+    let panel = compositor.CreateContainerVisual()?;
+    if let Some((background, r)) = wallpaper {
+        root.Children()?.InsertAtBottom(&layer(background)?)?;
+        let desc = swap.GetDesc1()?;
+        let size = Vector2 {
+            X: desc.Width as f32,
+            Y: desc.Height as f32,
+        };
+        panel.SetSize(size)?;
+        let shape = compositor.CreateRoundedRectangleGeometry()?;
+        shape.SetSize(size)?;
+        shape.SetCornerRadius(Vector2 { X: r, Y: r })?;
+        panel.SetClip(&compositor.CreateGeometricClipWithGeometry(&shape)?)?;
+        panel.SetOpacity(0.)?;
+    } else {
+        panel.SetRelativeSizeAdjustment(fill)?;
+    }
     let glass = compositor.CreateSpriteVisual()?;
-    glass.SetRelativeSizeAdjustment(fill)?;
     let backdrop = compositor.CreateBackdropBrush()?;
     let source = windows::UI::Composition::CompositionEffectSourceParameter::Create(
         &windows::core::HSTRING::from("backdrop"),
@@ -2721,15 +2981,14 @@ pub(crate) unsafe fn create_window_backdrop(
     let brush = factory.CreateBrush()?;
     brush.SetSourceParameter(&windows::core::HSTRING::from("backdrop"), &backdrop)?;
     glass.SetBrush(&brush)?;
-    root.Children()?.InsertAtBottom(&glass)?;
-    let surface_interop: ICompositorInterop = compositor.cast()?;
-    let surface = surface_interop.CreateCompositionSurfaceForSwapChain(swap)?;
-    let controls = compositor.CreateSpriteVisual()?;
-    controls.SetRelativeSizeAdjustment(fill)?;
-    controls.SetBrush(&compositor.CreateSurfaceBrushWithSurface(&surface)?)?;
-    root.Children()?.InsertAtTop(&controls)?;
+    glass.SetRelativeSizeAdjustment(fill)?;
+    panel.Children()?.InsertAtBottom(&glass)?;
+    panel.Children()?.InsertAtTop(&layer(swap)?)?;
+    root.Children()?.InsertAtTop(&panel)?;
+    let interop: ICompositorDesktopInterop = compositor.cast()?;
+    let target = interop.CreateDesktopWindowTarget(HWND(hwnd as _), true)?;
     target.SetRoot(&root)?;
-    Ok(target)
+    Ok((target, panel))
 }
 
 unsafe fn attach_settings_surface(canvas: &mut Canvas, hwnd: Hwnd, scale: f32) -> (bool, bool) {
@@ -2808,19 +3067,78 @@ unsafe fn apply_live_backdrop(hwnd: Hwnd) -> bool {
 }
 
 pub unsafe fn open_about(owner: Hwnd, existing: Hwnd, settings: &Settings) -> Result<Hwnd, String> {
-    let hwnd = open(owner, existing, settings)?;
+    open_page(owner, existing, settings, true)
+}
+
+const SHOW_AFTER_COMMIT: usize = 4;
+
+unsafe fn show_settings(hwnd: Hwnd) {
+    ShowWindow(hwnd, 9);
+    SetForegroundWindow(hwnd);
+    SetTimer(hwnd, 1, 500, null());
+    let _ = InvalidateRect(HWND(hwnd as _), None, false);
+}
+
+// WM_PAINT skips hidden windows. Present the tinted UI before revealing the
+// window, then let the dispatcher commit the blur tree without blocking Kien.
+unsafe fn prepare_settings(hwnd: Hwnd, about: bool) {
     let ptr = GetWindowLongPtrW(hwnd, -21) as *mut RefCell<Window>;
-    if !ptr.is_null() {
-        if let Ok(mut data) = (*ptr).try_borrow_mut() {
-            data.section = Section::About;
-            data.focus = None;
-            let _ = InvalidateRect(HWND(hwnd as _), None, false);
+    if let Some(cell) = ptr.as_ref() {
+        if let Ok(mut data) = cell.try_borrow_mut() {
+            if about {
+                data.section = Section::About;
+                data.focus = None;
+            }
+            data.resize_surface();
+            if data.composited && IsWindowVisible(hwnd) == 0 {
+                data.render();
+                if let Some(gpu) = data.canvas.desktop_gpu() {
+                    gpu.present();
+                    if let Some(commit) = gpu.commit_backdrop() {
+                        if SetTimer(hwnd, SHOW_AFTER_COMMIT, 16, null()) != 0 {
+                            data.opening = Some((commit, Instant::now()));
+                            return;
+                        }
+                    }
+                }
+            }
         }
     }
-    Ok(hwnd)
+    show_settings(hwnd);
 }
+
+// Keep the page and scroll state for a quick reopen. A long-hidden settings
+// window should not retain its preview textures, text layouts or swap chain.
+const RELEASE_SURFACE: usize = 3;
+pub unsafe fn hide(hwnd: Hwnd) {
+    if hwnd == 0 {
+        return;
+    }
+    KillTimer(hwnd, 1);
+    KillTimer(hwnd, 2);
+    KillTimer(hwnd, SHOW_AFTER_COMMIT);
+    let ptr = GetWindowLongPtrW(hwnd, -21) as *mut RefCell<Window>;
+    if let Some(cell) = ptr.as_ref() {
+        if let Ok(mut data) = cell.try_borrow_mut() {
+            data.opening = None;
+        }
+    }
+    ShowWindow(hwnd, 0);
+    SetTimer(hwnd, RELEASE_SURFACE, 5000, null());
+}
+
 pub unsafe fn open(owner: Hwnd, existing: Hwnd, settings: &Settings) -> Result<Hwnd, String> {
+    open_page(owner, existing, settings, false)
+}
+
+unsafe fn open_page(
+    owner: Hwnd,
+    existing: Hwnd,
+    settings: &Settings,
+    about: bool,
+) -> Result<Hwnd, String> {
     if existing != 0 && IsWindow(HWND(existing as _)).as_bool() {
+        KillTimer(existing, RELEASE_SURFACE);
         sync(existing, settings);
         let ptr = GetWindowLongPtrW(existing, -21) as *mut RefCell<Window>;
         if !ptr.is_null() {
@@ -2828,9 +3146,7 @@ pub unsafe fn open(owner: Hwnd, existing: Hwnd, settings: &Settings) -> Result<H
                 data.refresh_backdrop();
             }
         }
-        ShowWindow(existing, 9);
-        SetForegroundWindow(existing);
-        SetTimer(existing, 1, 500, null());
+        prepare_settings(existing, about);
         return Ok(existing);
     }
     let instance = GetModuleHandleW(null());
@@ -2868,6 +3184,10 @@ pub unsafe fn open(owner: Hwnd, existing: Hwnd, settings: &Settings) -> Result<H
     if hwnd == 0 {
         return Err(format!("Unable to open settings: {}", GetLastError()));
     }
+    // DWM snapshots the unblurred backdrop during its default window
+    // transition. Compose live glass from the first visible frame instead.
+    let disable_transitions = 1i32;
+    DwmSetWindowAttribute(hwnd, 3, &disable_transitions as *const _ as _, 4);
     let dark = 1i32;
     DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as _, 4);
     let corners = 2i32;
@@ -2909,12 +3229,11 @@ pub unsafe fn open(owner: Hwnd, existing: Hwnd, settings: &Settings) -> Result<H
         motion: HashMap::new(),
         motion_active: false,
         started: Instant::now(),
+        desktop_preview: Default::default(),
+        opening: None,
     }));
     SetWindowLongPtrW(hwnd, -21, Box::into_raw(data) as isize);
-    SetTimer(hwnd, 1, 500, null());
-    ShowWindow(hwnd, 5);
-    SetForegroundWindow(hwnd);
-    let _ = InvalidateRect(HWND(hwnd as _), None, false);
+    prepare_settings(hwnd, about);
     Ok(hwnd)
 }
 unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
@@ -2928,9 +3247,7 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
         return DefWindowProcW(hwnd, msg, w, l);
     }
     if msg == WM_CLOSE {
-        KillTimer(hwnd, 1);
-        KillTimer(hwnd, 2);
-        ShowWindow(hwnd, 0);
+        hide(hwnd);
         return 0;
     }
     let ptr = GetWindowLongPtrW(hwnd, -21) as *mut RefCell<Window>;
@@ -2985,13 +3302,50 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
             0
         }
         0x5 => {
-            if w != 1 {
+            if w == 1 {
+                KillTimer(hwnd, 2);
+            } else if IsWindowVisible(hwnd) != 0 {
                 data.resize_surface();
                 let _ = InvalidateRect(HWND(hwnd as _), None, false);
             }
             0
         }
         WM_TIMER => {
+            if w == SHOW_AFTER_COMMIT {
+                let Some((commit, start)) = &data.opening else {
+                    return 0;
+                };
+                // A stalled compositor must never keep Settings hidden.
+                if start.elapsed() < Duration::from_millis(200)
+                    && matches!(
+                        commit.Status(),
+                        Ok(windows::Foundation::AsyncStatus::Started)
+                    )
+                {
+                    return 0;
+                }
+                KillTimer(hwnd, SHOW_AFTER_COMMIT);
+                data.opening = None;
+                drop(data);
+                show_settings(hwnd);
+                return 0;
+            }
+            if w == RELEASE_SURFACE {
+                KillTimer(hwnd, RELEASE_SURFACE);
+                if IsWindowVisible(hwnd) == 0 {
+                    // resize_surface reattaches the original renderer on reopen.
+                    if let Ok(idle) = Canvas::new(8, 8, data.scale) {
+                        data.canvas.detach_gpu();
+                        data.canvas = idle;
+                        data.desktop_preview = Default::default();
+                        data.motion.clear();
+                    }
+                }
+                return 0;
+            }
+            if IsWindowVisible(hwnd) == 0 {
+                return 0;
+            }
             if w == 1 {
                 PostMessageW(data.owner, WM_SETTINGS, Command::Refresh as usize, 0);
                 if data.section == Section::Widget {
@@ -3006,12 +3360,25 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(HWND(hwnd as _), &mut ps);
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                let _ = EndPaint(HWND(hwnd as _), &ps);
+                return 0;
+            }
             data.resize_surface();
             data.render();
             data.canvas.blit_to(dc.0 as isize);
             let _ = EndPaint(HWND(hwnd as _), &ps);
-            if data.motion_active {
-                SetTimer(hwnd, 2, 16, null());
+            if data.motion_active && IsWindowVisible(hwnd) != 0 {
+                SetTimer(
+                    hwnd,
+                    2,
+                    if data.section == Section::Desktop {
+                        33
+                    } else {
+                        16
+                    },
+                    null(),
+                );
             } else {
                 KillTimer(hwnd, 2);
             }
@@ -3128,9 +3495,7 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
         0x100 => {
             match w {
                 27 => {
-                    KillTimer(hwnd, 1);
-                    KillTimer(hwnd, 2);
-                    ShowWindow(hwnd, 0);
+                    hide(hwnd);
                 }
                 9 => {
                     let count = data.hits.len();
@@ -3184,12 +3549,15 @@ pub unsafe fn capture(settings: &Settings, directory: &std::path::Path) -> Resul
         motion: HashMap::new(),
         motion_active: false,
         started: Instant::now(),
+        desktop_preview: Default::default(),
+        opening: None,
     };
     for section in [
         Section::General,
         Section::StatusRing,
         Section::Appearance,
         Section::Music,
+        Section::Desktop,
         Section::PageOrder,
         Section::Pomodoro,
         Section::Shelf,
@@ -3198,6 +3566,68 @@ pub unsafe fn capture(settings: &Settings, directory: &std::path::Path) -> Resul
         Section::About,
     ] {
         window.section = section;
+        if section == Section::Music {
+            let saved = window.snapshot.lyric_mode;
+            for mode in [
+                LyricMode::Static,
+                LyricMode::Lines,
+                LyricMode::BigWords,
+                LyricMode::Lens,
+            ] {
+                window.snapshot.lyric_mode = mode;
+                window.started = Instant::now();
+                window.motion.clear();
+                window.render();
+                window
+                    .canvas
+                    .save(&directory.join(format!("Settings-Lyrics-{mode:?}.png")));
+            }
+            window.snapshot.lyric_mode = saved;
+        }
+        if section == Section::Desktop {
+            let desktop = window.snapshot.desktop;
+            let host = CreateWindowExW(
+                0x08200000,
+                wide("STATIC").as_ptr(),
+                null(),
+                0x80000000,
+                0,
+                0,
+                820,
+                700,
+                0,
+                0,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if host != 0 && window.canvas.attach_gpu(host, 1.).is_ok() {
+                for (name, style, seconds) in [
+                    ("Desktop Lyrics", desktop.style, 0.),
+                    ("Stars", DesktopStyle::Stars, 4.8),
+                    ("Rush", DesktopStyle::Rush, 4.8),
+                    ("Desktop-Album", DesktopStyle::Lines, 4.4),
+                    ("Desktop-Glow", DesktopStyle::Stars, 4.8),
+                ] {
+                    window.desktop_preview.reset();
+                    window.snapshot.desktop.style = style;
+                    window.snapshot.desktop.glow = name == "Desktop-Glow";
+                    window.started = Instant::now() - std::time::Duration::from_secs_f64(seconds);
+                    window.motion.clear();
+                    window
+                        .canvas
+                        .capture_next(&directory.join(format!("Settings-{name}.png")));
+                    window.render();
+                    window.canvas.blit_to(0);
+                }
+                window.snapshot.desktop = desktop;
+                window.canvas.detach_gpu();
+                DestroyWindow(host);
+                continue;
+            }
+            if host != 0 {
+                DestroyWindow(host);
+            }
+        }
         window.motion.clear();
         window.render();
         window.canvas.save(&directory.join(format!(
@@ -3210,6 +3640,45 @@ pub unsafe fn capture(settings: &Settings, directory: &std::path::Path) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Interactive Windows QA only. The capture harness samples the desktop
+    // during cold start, rapid reopen and reopen after the GPU release timer.
+    #[test]
+    #[ignore = "opens a real Settings window on the interactive desktop"]
+    fn settings_first_frame() {
+        unsafe {
+            SetProcessDpiAwarenessContext(-4);
+            OleInitialize(null());
+            let settings = Settings::default();
+            let mut hwnd = 0;
+            for wait in [0, 400, 5400] {
+                let pump = |window, ms| {
+                    let timer = SetTimer(window, 91, ms, null());
+                    assert_ne!(timer, 0);
+                    let mut msg = Msg::default();
+                    while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                        if msg.hwnd == window && msg.message == WM_TIMER && msg.wparam == timer {
+                            break;
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    KillTimer(window, timer);
+                };
+                if wait != 0 {
+                    hide(hwnd);
+                    pump(hwnd, wait);
+                }
+                hwnd = open(0, hwnd, &settings).unwrap();
+                pump(hwnd, 750);
+                assert_ne!(IsWindowVisible(hwnd), 0);
+                let cell = &*(GetWindowLongPtrW(hwnd, -21) as *const RefCell<Window>);
+                assert!(cell.borrow().glass_backdrop);
+                assert!(cell.borrow().opening.is_none());
+            }
+            DestroyWindow(hwnd);
+            OleUninitialize();
+        }
+    }
     #[test]
     fn control_motion_eases_to_target_and_stops() {
         let start = Instant::now();
@@ -3298,6 +3767,8 @@ mod tests {
             motion: HashMap::new(),
             motion_active: false,
             started: Instant::now(),
+            desktop_preview: Default::default(),
+            opening: None,
         };
         unsafe { window.render() };
         assert!(window.motion_active);

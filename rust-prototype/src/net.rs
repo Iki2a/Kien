@@ -32,6 +32,12 @@ extern "system" {
         send: i32,
         receive: i32,
     ) -> i32;
+    fn WinHttpSetOption(
+        handle: *mut c_void,
+        option: u32,
+        buffer: *const c_void,
+        length: u32,
+    ) -> i32;
     fn WinHttpSendRequest(
         request: *mut c_void,
         headers: *const u16,
@@ -83,6 +89,22 @@ fn ok(value: i32) -> Result<(), String> {
     }
 }
 pub fn get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    request(url, limit, None)
+}
+
+// Keep credentials scoped to the Spotify API, including on redirects.
+pub fn spotify_search(query: &str, token: &str) -> Result<Vec<u8>, String> {
+    if token.is_empty() || token.len() > 8192 || !token.bytes().all(|v| v.is_ascii_graphic()) {
+        return Err("Invalid Spotify access token".into());
+    }
+    let url = format!(
+        "https://api.spotify.com/v1/search?type=track&limit=10&q={}",
+        urlencoding::encode(query)
+    );
+    request(&url, 1024 * 1024, Some(token))
+}
+
+fn request(url: &str, limit: usize, bearer: Option<&str>) -> Result<Vec<u8>, String> {
     let rest = url.strip_prefix("https://").ok_or("HTTPS required")?;
     let (host, path) = rest
         .split_once('/')
@@ -115,7 +137,21 @@ pub fn get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             null(),
             0x00800000,
         ))?;
-        ok(WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0))?;
+        let header = bearer.map(|token| wide(&format!("Authorization: Bearer {token}\r\n")));
+        let (ptr, len) = if let Some(ref header) = header {
+            // WINHTTP_OPTION_REDIRECT_POLICY / WINHTTP_OPTION_REDIRECT_POLICY_NEVER.
+            let never = 0u32;
+            ok(WinHttpSetOption(
+                request.0,
+                88,
+                (&never as *const u32).cast(),
+                4,
+            ))?;
+            (header.as_ptr(), (header.len() - 1) as u32)
+        } else {
+            (null(), 0)
+        };
+        ok(WinHttpSendRequest(request.0, ptr, len, null(), 0, 0, 0))?;
         ok(WinHttpReceiveResponse(request.0, null_mut()))?;
         let mut status = 0u32;
         let mut size = 4u32;

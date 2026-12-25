@@ -16,6 +16,7 @@ extern "system" {
 }
 struct State {
     active: bool,
+    desktop: bool,
     slow: bool,
     stop: bool,
 }
@@ -28,6 +29,7 @@ impl FrameClock {
         let state = Arc::new((
             Mutex::new(State {
                 active: false,
+                desktop: false,
                 slow: false,
                 stop: false,
             }),
@@ -38,13 +40,13 @@ impl FrameClock {
         let worker = std::thread::spawn(move || loop {
             let (lock, wake) = &*shared;
             let mut s = lock.lock().unwrap();
-            while !s.active && !s.stop {
+            while !s.active && !s.desktop && !s.stop {
                 s = wake.wait(s).unwrap();
             }
             if s.stop {
                 break;
             }
-            let slow = s.slow;
+            let slow = s.slow && !s.desktop;
             drop(s);
             if slow {
                 std::thread::sleep(Duration::from_millis(48));
@@ -59,9 +61,11 @@ impl FrameClock {
             if before.elapsed() < Duration::from_millis(2) {
                 std::thread::sleep(Duration::from_millis(8));
             }
-            if !shared.0.lock().unwrap().active {
+            let state = shared.0.lock().unwrap();
+            if !state.active && !state.desktop {
                 continue;
             }
+            drop(state);
             if !PENDING.swap(true, Ordering::AcqRel) {
                 if unsafe { crate::native::PostMessageW(hwnd, WM_FRAME, 0, 0) } == 0 {
                     PENDING.store(false, Ordering::Release);
@@ -87,8 +91,12 @@ impl FrameClock {
     pub fn set_slow(&self, slow: bool) {
         self.state.0.lock().unwrap().slow = slow;
     }
-    pub fn received(&self) {
-        acknowledge();
+    pub fn desktop(&self, active: bool) {
+        let mut state = self.state.0.lock().unwrap();
+        if active && !state.desktop {
+            self.state.1.notify_one();
+        }
+        state.desktop = active;
     }
 }
 impl Drop for FrameClock {

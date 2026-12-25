@@ -2,6 +2,7 @@
 use crate::render::Canvas;
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Desktop,
     Lyrics,
     MusicNote,
     Play,
@@ -128,6 +129,30 @@ pub unsafe fn glow(canvas: &Canvas, icon: Icon, x: f32, y: f32, size: f32) {
         draw(canvas, icon, x + dx, y + dy, size, color);
     }
 }
+pub unsafe fn mode_glow(
+    canvas: &Canvas,
+    icon: Icon,
+    x: f32,
+    y: f32,
+    size: f32,
+    tint: u32,
+    intensity: f32,
+) {
+    for (dx, dy, sample) in glow_samples() {
+        // Compensate for the lower luminance of colored light on black.
+        let alpha = ((sample >> 24) as f32 * 1.8 * intensity).round() as u32;
+        if alpha > 0 {
+            draw(
+                canvas,
+                icon,
+                x + dx,
+                y + dy,
+                size,
+                (alpha << 24) | (tint & 0xffffff),
+            );
+        }
+    }
+}
 pub fn glow_samples() -> impl Iterator<Item = (f32, f32, u32)> {
     // Keep hover light close to the control so small strokes remain crisp.
     [(1.25, 0x09ffffffu32), (2.5, 0x03ffffff)]
@@ -176,6 +201,27 @@ pub unsafe fn shelf_tray(canvas: &Canvas, x: f32, y: f32, size: f32, fill: u32, 
         inset,
     );
 }
+/// Monitor outline for both desktop players.
+pub(crate) fn monitor(line: impl Fn(f32, f32, f32, f32)) {
+    let outline = [
+        (2.5, 3.),
+        (17.5, 3.),
+        (19., 4.5),
+        (19., 13.),
+        (17.5, 14.5),
+        (2.5, 14.5),
+        (1., 13.),
+        (1., 4.5),
+        (2.5, 3.),
+    ];
+    for segment in outline.windows(2) {
+        let [(a, b), (c, d)] = [segment[0], segment[1]];
+        line(a, b, c, d);
+    }
+    line(10., 14.5, 10., 18.);
+    line(6., 18., 14., 18.);
+}
+
 pub unsafe fn draw(canvas: &Canvas, icon: Icon, x: f32, y: f32, size: f32, c: u32) {
     let s = size / 20.;
     let line = |a: f32, b: f32, d: f32, e: f32| {
@@ -278,20 +324,24 @@ pub unsafe fn draw(canvas: &Canvas, icon: Icon, x: f32, y: f32, size: f32, c: u3
                 );
             }
         }
+        Icon::Desktop => {
+            canvas.stroke_rect(x + s, y + 2.5 * s, 18. * s, 12. * s, 2.5 * s, 1.5 * s, c);
+            line(10., 14.5, 10., 18.);
+            line(6., 18., 14., 18.);
+        }
         Icon::Lyrics => {
-            line(11., 2.5, 4., 2.5);
-            canvas.arc(x + 2. * s, y + 2.5 * s, 4. * s, 180., 90., 1.5 * s, c);
-            line(2., 4.5, 2., 16.);
-            canvas.arc(x + 2. * s, y + 14. * s, 4. * s, 90., 90., 1.5 * s, c);
-            line(4., 18., 10., 18.);
-            for (b, d) in [(6.5, 10.), (10., 10.), (13.5, 8.)] {
-                line(5., b, d, b);
+            for (row, end) in [(4.5, 8.5), (8., 8.5), (11.5, 5.5), (15., 4.5)] {
+                line(1.5, row, end, row);
             }
-            line(15., 15., 15., 5.5);
-            line(15., 5.5, 18., 4.5);
-            line(18., 4.5, 18., 7.5);
-            line(18., 7.5, 15., 8.5);
-            canvas.circle(x + 11.3 * s, y + 13. * s, 4.4 * s, c);
+            canvas.arc(x + 7. * s, y + 12.25 * s, 6. * s, 0., 360., 1.5 * s, c);
+            line(13., 15.25, 13., 2.);
+            canvas.bezier(
+                [(13., 2.), (15., 5.5), (19., 5.5), (19., 8.5)]
+                    .map(|(a, b)| (x + a * s, y + b * s)),
+                1.5 * s,
+                c,
+            );
+            canvas.arc(x + 11. * s, y + 4.5 * s, 8. * s, 0., 78., 1.5 * s, c);
         }
         Icon::Play => poly(&[(5., 3.), (16., 10.), (5., 17.)]),
         Icon::Pause => {

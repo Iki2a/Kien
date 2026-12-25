@@ -86,6 +86,7 @@ extern "system" {
     fn GdipCreatePath(mode: i32, path: *mut P) -> i32;
     fn GdipAddPathArc(path: P, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
     fn GdipClosePathFigure(path: P) -> i32;
+    fn GdipDrawPath(g: P, pen: P, path: P) -> i32;
     fn GdipFillPath(g: P, b: P, path: P) -> i32;
     fn GdipDeletePath(path: P) -> i32;
     fn GdipAddPathBezier(
@@ -137,6 +138,33 @@ extern "system" {
     ) -> i32;
     fn GdipSaveImageToFile(image: P, path: *const u16, clsid: *const [u8; 16], params: P) -> i32;
 }
+// The artwork worker needs the decoder lifetime without allocating a canvas.
+pub(crate) struct Decoder(usize);
+impl Decoder {
+    pub(crate) unsafe fn new() -> Result<Self, String> {
+        let mut token = 0;
+        if GdiplusStartup(
+            &mut token,
+            &Startup {
+                version: 1,
+                callback: null_mut(),
+                background: 0,
+                codecs: 0,
+            },
+            null_mut(),
+        ) != 0
+        {
+            return Err("GDI+ startup failed".into());
+        }
+
+        Ok(Self(token))
+    }
+}
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { GdiplusShutdown(self.0) }
+    }
+}
 pub struct Canvas {
     gpu: Option<crate::gpu::Gpu>,
     host_bounds: std::cell::Cell<(i32, i32, i32, i32)>,
@@ -144,7 +172,7 @@ pub struct Canvas {
     glass_active: std::cell::Cell<bool>,
     content_transform_state: std::cell::Cell<Option<u32>>,
     input_origin: std::cell::Cell<f32>,
-    token: usize,
+    _decoder: Decoder,
     dc: Handle,
     bitmap: Handle,
     old: Handle,
@@ -222,6 +250,78 @@ impl Canvas {
             (self.measure_text(text, size, true) / w).ceil() as u32
         }
     }
+    pub unsafe fn word_lyrics(
+        &self,
+        lines: &[crate::lyrics::Line],
+        roman: bool,
+        pos: f64,
+        playing: bool,
+        lens: bool,
+        lx: f32,
+        cy: f32,
+        width: f32,
+    ) {
+        let current = lines.partition_point(|l| l.at <= pos).saturating_sub(1);
+        let height = 135_f32.min(width / 1.6);
+        self.begin_lyrics(lx, cy - 57.5, width, 115.);
+        let paint = |time, alpha: f32| {
+            crate::word_motion::frame(lines, roman, time, lens, |mut p| {
+                p.opacity *= alpha;
+                self.staged_word(p, lx + width / 2., cy, height, lens);
+            })
+        };
+        // Short trailing exposures only while words are moving.
+        let moving = !lens
+            && playing
+            && lines[current.saturating_sub(1)..(current + 2).min(lines.len())]
+                .iter()
+                .flat_map(|l| l.display(roman).1)
+                .any(|w| (-0.045..0.23).contains(&(pos - w.at)));
+        if moving {
+            paint(pos - 0.042, 0.12);
+            paint(pos - 0.028, 0.18);
+            paint(pos - 0.014, 0.28);
+        }
+        paint(pos, if moving { 0.87 } else { 1. });
+        self.end_lyrics();
+    }
+
+    unsafe fn staged_word(
+        &self,
+        p: crate::word_motion::Pose<'_>,
+        cx: f32,
+        cy: f32,
+        height: f32,
+        lens: bool,
+    ) {
+        if let Some(g) = &self.gpu {
+            g.staged_word(p, cx, cy, height, lens, 0xffffffff);
+        } else {
+            let size = p.em * height;
+            if p.panel > 0. {
+                let width = self.measure_text(p.text, size, true) + 0.18 * size;
+                self.rect(
+                    cx + p.x * height - width * 0.5,
+                    cy + p.y * height - size * 0.62,
+                    width,
+                    size * 1.18,
+                    2.,
+                    ((p.opacity * p.panel * 33.) as u32) << 24 | 0xffffff,
+                );
+            }
+            self.text(
+                p.text,
+                cx + (p.x - 0.8) * height,
+                cy + p.y * height - size * 0.7,
+                height * 1.6,
+                size * 1.4,
+                size,
+                true,
+                ((p.opacity * 255.) as u32) << 24 | 0xffffff,
+                true,
+            );
+        }
+    }
     pub unsafe fn lyric_text(
         &self,
         text: &str,
@@ -269,6 +369,9 @@ impl Canvas {
         for (dx, dy, c) in crate::icons::glow_samples() {
             self.rect(x + dx, y + dy, w, h, r, c);
         }
+    }
+    pub(crate) fn desktop_gpu(&self) -> Option<&crate::gpu::Gpu> {
+        self.gpu.as_ref()
     }
     pub unsafe fn attach_gpu(&mut self, hwnd: Hwnd, scale: f32) -> Result<(), String> {
         self.gpu = Some(
@@ -484,7 +587,7 @@ impl Canvas {
             glass_active: std::cell::Cell::new(false),
             content_transform_state: std::cell::Cell::new(None),
             input_origin: std::cell::Cell::new(0.),
-            token: 0,
+            _decoder: Decoder::new()?,
             dc: 0,
             bitmap: 0,
             old: 0,
@@ -503,19 +606,6 @@ impl Canvas {
             pngs: Default::default(),
             fonts: Default::default(),
         };
-        if GdiplusStartup(
-            &mut c.token,
-            &Startup {
-                version: 1,
-                callback: null_mut(),
-                background: 0,
-                codecs: 0,
-            },
-            null_mut(),
-        ) != 0
-        {
-            return Err("GDI+ startup failed".into());
-        }
         c.dc = CreateCompatibleDC(0);
         let info = BitmapInfo {
             header: BitmapInfoHeader {
@@ -603,6 +693,42 @@ impl Canvas {
         }
         GdipGraphicsClear(self.g, 0);
     }
+    unsafe fn rounded_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> P {
+        let r = r.min(w / 2.).min(h / 2.);
+        let mut p = null_mut();
+        GdipCreatePath(0, &mut p);
+        for (a, b, start) in [
+            (x, y, 180.),
+            (x + w - 2. * r, y, 270.),
+            (x + w - 2. * r, y + h - 2. * r, 0.),
+            (x, y + h - 2. * r, 90.),
+        ] {
+            GdipAddPathArc(p, a, b, 2. * r, 2. * r, start, 90.);
+        }
+        GdipClosePathFigure(p);
+        p
+    }
+    pub unsafe fn stroke_rect(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        width: f32,
+        color: u32,
+    ) {
+        if let Some(g) = &self.gpu {
+            g.stroke_rect(x, y, w, h, r, width, color);
+            return;
+        }
+        let path = Self::rounded_path(x, y, w, h, r);
+        let mut pen = null_mut();
+        GdipCreatePen1(color, width, 2, &mut pen);
+        GdipDrawPath(self.g, pen, path);
+        GdipDeletePen(pen);
+        GdipDeletePath(path);
+    }
     pub unsafe fn rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
         if let Some(g) = &self.gpu {
             g.rect(x, y, w, h, r, color);
@@ -616,18 +742,7 @@ impl Canvas {
         if r <= 0. {
             GdipFillRectangle(self.g, b, x, y, w, h);
         } else {
-            let r = r.min(w / 2.).min(h / 2.);
-            let mut p = null_mut();
-            GdipCreatePath(0, &mut p);
-            for (a, b, start) in [
-                (x, y, 180.),
-                (x + w - 2. * r, y, 270.),
-                (x + w - 2. * r, y + h - 2. * r, 0.),
-                (x, y + h - 2. * r, 90.),
-            ] {
-                GdipAddPathArc(p, a, b, 2. * r, 2. * r, start, 90.);
-            }
-            GdipClosePathFigure(p);
+            let p = Self::rounded_path(x, y, w, h, r);
             GdipFillPath(self.g, b, p);
             GdipDeletePath(p);
         }
@@ -944,54 +1059,27 @@ impl Canvas {
             self.art_source = bytes.cloned();
             self.accent = 0xff191920;
             if let Some(bytes) = bytes {
-                let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
-                if !stream.is_null() {
-                    GdipLoadImageFromStream(stream, &mut self.art);
-                    if !self.art.is_null() {
-                        let mut width = 0;
-                        let mut height = 0;
-                        GdipGetImageWidth(self.art, &mut width);
-                        GdipGetImageHeight(self.art, &mut height);
-                        let ratio = 256. / width.max(height).max(1) as f32;
-                        let mut thumbnail = null_mut();
-                        GdipGetImageThumbnail(
+                self.art = thumbnail(bytes, 256.);
+                if !self.art.is_null() {
+                    let mut sum = [0u32; 3];
+                    let mut width = 0;
+                    let mut height = 0;
+                    GdipGetImageWidth(self.art, &mut width);
+                    GdipGetImageHeight(self.art, &mut height);
+                    for i in 1..=8 {
+                        let mut color = 0;
+                        GdipBitmapGetPixel(
                             self.art,
-                            (width as f32 * ratio).max(1.) as u32,
-                            (height as f32 * ratio).max(1.) as u32,
-                            &mut thumbnail,
-                            null_mut(),
-                            null_mut(),
+                            (width * i / 9) as i32,
+                            (height * (9 - i) / 9) as i32,
+                            &mut color,
                         );
-                        GdipDisposeImage(self.art);
-                        self.art = thumbnail;
-                        if !self.art.is_null() {
-                            let mut sum = [0u32; 3];
-                            let mut width = 0;
-                            let mut height = 0;
-                            GdipGetImageWidth(self.art, &mut width);
-                            GdipGetImageHeight(self.art, &mut height);
-                            for i in 1..=8 {
-                                let mut color = 0;
-                                GdipBitmapGetPixel(
-                                    self.art,
-                                    (width * i / 9) as i32,
-                                    (height * (9 - i) / 9) as i32,
-                                    &mut color,
-                                );
-                                sum[0] += (color >> 16) & 255;
-                                sum[1] += (color >> 8) & 255;
-                                sum[2] += color & 255;
-                            }
-                            self.accent = 0xff000000
-                                | ((sum[0] / 16) << 16)
-                                | ((sum[1] / 16) << 8)
-                                | (sum[2] / 16);
-                        }
+                        sum[0] += (color >> 16) & 255;
+                        sum[1] += (color >> 8) & 255;
+                        sum[2] += color & 255;
                     }
-                    let v = *(stream as *mut *mut *mut c_void);
-                    let release: unsafe extern "system" fn(P) -> u32 =
-                        std::mem::transmute(*v.add(2));
-                    release(stream);
+                    self.accent =
+                        0xff000000 | ((sum[0] / 16) << 16) | ((sum[1] / 16) << 8) | (sum[2] / 16);
                 }
             }
         }
@@ -1201,6 +1289,69 @@ impl Canvas {
         );
     }
 }
+unsafe fn with_art<T>(bytes: &[u8], read: impl FnOnce(P, u32, u32) -> T) -> Option<T> {
+    let mut art = null_mut();
+    let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+    if stream.is_null() {
+        return None;
+    }
+    GdipLoadImageFromStream(stream, &mut art);
+    let result = if art.is_null() {
+        None
+    } else {
+        let mut width = 0;
+        let mut height = 0;
+        GdipGetImageWidth(art, &mut width);
+        GdipGetImageHeight(art, &mut height);
+        let value = read(art, width, height);
+        GdipDisposeImage(art);
+        Some(value)
+    };
+    let v = *(stream as *mut *mut *mut c_void);
+    let release: unsafe extern "system" fn(P) -> u32 = std::mem::transmute(*v.add(2));
+    release(stream);
+    result
+}
+
+unsafe fn scaled_art(art: P, width: u32, height: u32, side: f32) -> P {
+    let ratio = side / width.max(height).max(1) as f32;
+    let mut thumbnail = null_mut();
+    GdipGetImageThumbnail(
+        art,
+        (width as f32 * ratio).max(1.) as u32,
+        (height as f32 * ratio).max(1.) as u32,
+        &mut thumbnail,
+        null_mut(),
+        null_mut(),
+    );
+    thumbnail
+}
+
+unsafe fn thumbnail(bytes: &[u8], side: f32) -> P {
+    with_art(bytes, |art, w, h| scaled_art(art, w, h, side)).unwrap_or(null_mut())
+}
+
+pub(crate) unsafe fn cover_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    with_art(bytes, |_, w, h| (w, h))
+}
+
+pub unsafe fn cover_pixels(bytes: &[u8], side: f32) -> Option<(u32, u32, Vec<u8>)> {
+    with_art(bytes, |art, w, h| {
+        // Decode the original while its stream is alive. Only downsample oversized
+        // covers, avoiding embedded thumbnails and a redundant upscale.
+        if w.max(h) as f32 <= side {
+            return image_pixels(art);
+        }
+        let small = scaled_art(art, w, h, side);
+        if small.is_null() {
+            return None;
+        }
+        let data = image_pixels(small);
+        GdipDisposeImage(small);
+        data
+    })?
+}
+
 unsafe fn image_pixels(image: P) -> Option<(u32, u32, Vec<u8>)> {
     let mut width = 0;
     let mut height = 0;
@@ -1313,9 +1464,6 @@ impl Drop for Canvas {
             }
             if self.dc != 0 {
                 DeleteDC(self.dc);
-            }
-            if self.token != 0 {
-                GdiplusShutdown(self.token);
             }
         }
     }

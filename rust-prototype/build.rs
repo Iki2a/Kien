@@ -49,7 +49,45 @@ fn main() {
         word(&mut group, index + 1);
     }
     resource(&mut res, 14, 1, &group);
+    // Request the Windows segment heap for the mixed sizes of image and UI allocations.
+    resource(&mut res, 24, 1, br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+    <assemblyIdentity type="win32" name="Kien" version="1.0.0.0" processorArchitecture="*"/>
+    <application xmlns="urn:schemas-microsoft-com:asm.v3">
+        <windowsSettings>
+            <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+        </windowsSettings>
+    </application>
+</assembly>"#);
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=kien-rust=/MANIFEST:NO");
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=src/gpu/lens.hlsl");
+    // Compile once at build time. The player never loads the shader compiler.
+    unsafe {
+        use windows::{core::s, Win32::Graphics::Direct3D::Fxc::D3DCompile};
+        let source = include_bytes!("src/gpu/lens.hlsl");
+        let mut compiled = None;
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            s!("lens.hlsl"),
+            None,
+            None,
+            s!("project"),
+            s!("cs_5_0"),
+            0,
+            0,
+            &mut compiled,
+            None,
+        )
+        .expect("Compile Lens projection");
+        let blob = compiled.unwrap();
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        fs::write(out.join("lens.cso"), bytes).unwrap();
+    }
     let res_path = out.join("kien.res");
     let obj_path = out.join("kien-icon.obj");
     fs::write(&res_path, res).unwrap();

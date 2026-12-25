@@ -346,6 +346,138 @@ unsafe fn bind(
     bindings.sort_by_key(|b| b.control.GetState().ok() != Some(AudioSessionStateActive));
     (bindings, managers, target.windows, browser)
 }
+mod bass;
+// Only bass levels cross the worker boundary. No PCM is retained and
+// no COM calls or device enumeration run on the animation thread.
+#[derive(Default)]
+pub(crate) struct GlowMeter {
+    key: String,
+    source: String,
+    level: Arc<std::sync::atomic::AtomicU32>,
+    last: Option<f32>,
+}
+impl GlowMeter {
+    pub(crate) fn sample(&mut self, media: &Media) -> f32 {
+        if self.key != media.key || self.source != media.source {
+            self.source.clone_from(&media.source);
+            self.key = media.key.clone();
+            self.level = Arc::default();
+            self.last = None;
+            if media.source.is_empty() {
+                return 0.;
+            }
+            let out = Arc::downgrade(&self.level);
+            let (source, title) = (media.source.clone(), media.title.clone());
+            let _ = std::thread::Builder::new()
+                .name("glow-level".into())
+                .spawn(move || unsafe {
+                    super::initialize();
+                    let Ok(devices) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                        &MMDeviceEnumerator,
+                        None,
+                        CLSCTX_ALL,
+                    ) else {
+                        return;
+                    };
+                    let dirty = Arc::new(AtomicBool::new(false));
+                    let rescan = Arc::new(AtomicBool::new(false));
+                    let mut stream: Option<bass::BassStream> = None;
+                    while out.strong_count() > 0 {
+                        rescan.store(false, Ordering::Release);
+                        let (sessions, _managers, _, _) =
+                            bind(&devices, &source, &title, &dirty, &rescan);
+                        // Never use the mixed endpoint. State notifications cause
+                        // a rebind when another session starts or stops.
+                        let mut active = sessions
+                            .iter()
+                            .filter(|s| s.control.GetState().ok() == Some(AudioSessionStateActive));
+                        let pid = match (active.next(), active.next()) {
+                            (Some(s), None) => s
+                                .control
+                                .cast::<IAudioSessionControl2>()
+                                .ok()
+                                .and_then(|c| c.GetProcessId().ok())
+                                .filter(|&id| id != 0),
+                            _ => None,
+                        };
+                        if stream.as_ref().map(|s| s.pid) != pid {
+                            stream = pid.and_then(|id| bass::BassStream::open(id).ok());
+                        }
+                        let retry = Instant::now()
+                            + Duration::from_secs(if stream.is_some() { 30 } else { 2 });
+                        let mut last_packet = Instant::now();
+                        while Instant::now() < retry && !rescan.load(Ordering::Acquire) {
+                            let Some(level) = out.upgrade() else {
+                                return;
+                            };
+                            let Some(reader) = stream.as_mut() else {
+                                level.store(1, Ordering::Relaxed);
+                                drop(level);
+                                std::thread::sleep(Duration::from_millis(80));
+                                continue;
+                            };
+                            match reader.poll() {
+                                Ok(Some(value)) => {
+                                    last_packet = Instant::now();
+                                    level.fetch_max(
+                                        value.clamp(0., 1.).to_bits() + 1,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                Ok(None) if last_packet.elapsed() < Duration::from_millis(80) => {}
+                                Ok(None) => level.store(1, Ordering::Relaxed),
+                                Err(_) => {
+                                    level.store(1, Ordering::Relaxed);
+                                    stream = None;
+                                    std::thread::sleep(Duration::from_millis(300));
+                                    break;
+                                }
+                            }
+                            drop(level);
+                            std::thread::sleep(Duration::from_millis(8));
+                        }
+                    }
+                });
+        }
+        if let Some(bits) = self.level.swap(0, Ordering::Relaxed).checked_sub(1) {
+            self.last = Some(f32::from_bits(bits));
+        }
+        self.last.unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn glow_meter_drops_old_peaks_when_player_disappears() {
+    let mut meter = GlowMeter {
+        source: "spotify".into(),
+        last: Some(0.8),
+        ..Default::default()
+    };
+    meter.level.store(0.9f32.to_bits() + 1, Ordering::Relaxed);
+    assert_eq!(meter.sample(&Media::default()), 0.);
+    assert!(meter.last.is_none());
+}
+#[cfg(test)]
+#[test]
+fn glow_meter_ignores_unrelated_output() {
+    if std::env::var_os("KIEN_TEST_METER").is_none() {
+        return;
+    }
+    let mut meter = GlowMeter::default();
+    let media = Media {
+        source: "kien-missing-player.exe".into(),
+        ..Default::default()
+    };
+    for _ in 0..100 {
+        assert_eq!(meter.sample(&media), 0.);
+        if meter.last.is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("Session scan did not complete");
+}
 unsafe fn apply_volume(
     volumes: impl IntoIterator<Item = ISimpleAudioVolume>,
     percent: i32,

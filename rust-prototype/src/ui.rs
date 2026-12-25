@@ -17,6 +17,7 @@ use std::{
 const WHITE: u32 = 0xffffffff;
 const DIM: u32 = 0xffb5b5be;
 const RED: u32 = 0xffff4c61;
+const MUSIC_PINK: u32 = 0xffff2d55;
 const GREEN: u32 = 0xff25d37e;
 const WM_SHELF_DRAG: u32 = 0x8030;
 const WM_SHELF_DRAG_DONE: u32 = 0x8031;
@@ -187,6 +188,15 @@ fn content_point(point: (f32, f32), scale: f32, center_y: f32) -> (f32, f32) {
         center_y + (point.1 - center_y) / scale,
     )
 }
+const HOVER_GRACE_MS: u32 = 700;
+
+fn hover_expired(last_inside: &mut Instant, now: Instant, inside_or_busy: bool) -> bool {
+    if inside_or_busy {
+        *last_inside = now;
+    }
+    now.saturating_duration_since(*last_inside) >= Duration::from_millis(HOVER_GRACE_MS as u64)
+}
+
 fn click_to_open(mode: OpenMode, browser_active: bool) -> bool {
     browser_active || mode == OpenMode::Click
 }
@@ -285,6 +295,7 @@ impl TimerRoundMotion {
 #[derive(Clone, Copy)]
 enum Action {
     Settings,
+    Desktop,
     Tab(Tab),
     Navigate(i32),
     Previous,
@@ -518,9 +529,26 @@ impl TodoRingMotion {
 fn compact_is_idle(playing: bool, phase: Phase) -> bool {
     !playing && phase != Phase::Running
 }
+fn dock_hit(x: f32, tab: Option<Tab>, progress: f32) -> Option<Hit> {
+    // The gear is at the outer end, clear of the page dots even during reveal.
+    (progress > 0.001 && (tab.is_none() || progress > 0.35)).then_some(Hit {
+        x: x - 3.,
+        y: 117.,
+        w: if tab.is_none() { 44. } else { 36. },
+        h: 31.,
+        action: tab.map(Action::Tab).unwrap_or(Action::Settings),
+    })
+}
 fn bottom_nav_hover(main_page: bool, point: (f32, f32), height: f32, reveal: f32) -> bool {
-    let half_width = if reveal > 0.001 { 116. } else { 32. };
-    main_page && (point.0 - 617. / 2.).abs() <= half_width && point.1 >= 116. && point.1 <= height
+    let (half_width, top) = if reveal > 0.001 {
+        (124., 110.)
+    } else {
+        (32., 116.)
+    };
+    main_page
+        && (point.0 - 617. / 2.).abs() <= half_width
+        && point.1 >= top
+        && point.1 <= height + 2.
 }
 fn swipe_pages_shelf(tab: Tab, count: usize, left: f32, point: (f32, f32)) -> bool {
     if tab != Tab::Shelf || count <= 5 {
@@ -637,6 +665,7 @@ fn record_clipboard(entries: &mut Vec<ClipboardEntry>, text: String, now: Instan
     entries.truncate(limit.max(4));
 }
 struct App {
+    desktop: crate::desktop_lyrics::Desktop,
     hwnd: Hwnd,
     canvas: Canvas,
     scale: f32,
@@ -667,6 +696,7 @@ struct App {
     nav_fades: [crate::visual_effects::HoverFade; 2],
     bottom_nav: crate::visual_effects::Presence,
     bottom_nav_fades: [crate::visual_effects::HoverFade; 6],
+    music_mode_fades: [crate::visual_effects::HoverFade; 2],
     bottom_nav_open: bool,
     settings_window: Hwnd,
     navigation_scroll: WheelNavigation,
@@ -679,7 +709,9 @@ struct App {
     drag_active: bool,
     hits: Vec<Hit>,
     mouse: (f32, f32),
+    hover_seen: Option<Instant>,
     last_pointer: Option<(f32, f32)>,
+    settings_press: Option<(f32, f32)>,
     mouse_idle: crate::visual_effects::MouseIdle,
     eyes_sleep: crate::visual_effects::EyeFade,
     eyes_bored: crate::visual_effects::EyeFade,
@@ -716,6 +748,7 @@ struct App {
     animation: bool,
     frame_clock: crate::frame_clock::FrameClock,
     last_frame: Instant,
+    compact_frame: Option<Instant>,
     frame_times: Vec<f64>,
     draw_times: Vec<f64>,
     custom_input: Option<String>,
@@ -794,7 +827,7 @@ impl App {
                 self.bottom_nav_fades[i].value(Instant::now())
             };
             let page_color = match i {
-                0 => 0xffff2d55, // Music and lyrics
+                0 => MUSIC_PINK, // Music and lyrics
                 1 => 0xff7955f6, // Pomodoro
                 2 => 0xffffbd22, // Shelf
                 3 => 0xff37d67e, // To-do
@@ -814,14 +847,8 @@ impl App {
                 self.canvas.end_page();
             }
             crate::icons::draw(&self.canvas, icon, icon_x, icon_y, icon_size, color);
-            if progress > 0.55 {
-                self.hits.push(Hit {
-                    x,
-                    y: 118.,
-                    w: 30.,
-                    h: 24.,
-                    action: tab.map(Action::Tab).unwrap_or(Action::Settings),
-                });
+            if let Some(hit) = dock_hit(x, tab, progress) {
+                self.hits.push(hit);
             }
         }
         self.canvas.end_page();
@@ -1030,6 +1057,20 @@ impl App {
                 self.eyes_bored = Default::default();
                 self.mouse_idle = Default::default();
             }
+            Command::DesktopEnabled => {
+                self.settings.desktop_lyrics.enabled = !self.settings.desktop_lyrics.enabled
+            }
+            Command::DesktopLines => self.settings.desktop_lyrics.style = DesktopStyle::Lines,
+            Command::DesktopBigWords => self.settings.desktop_lyrics.style = DesktopStyle::BigWords,
+            Command::DesktopLens => self.settings.desktop_lyrics.style = DesktopStyle::Lens,
+            Command::DesktopGlow => self.settings.desktop_lyrics.glow ^= true,
+            Command::ReduceStarMotion => self.settings.desktop_lyrics.reduce_star_motion ^= true,
+            Command::DesktopRush => self.settings.desktop_lyrics.style = DesktopStyle::Rush,
+            Command::DesktopStars => self.settings.desktop_lyrics.style = DesktopStyle::Stars,
+            Command::LyricsStatic => self.settings.lyric_mode = LyricMode::Static,
+            Command::LyricsLines => self.settings.lyric_mode = LyricMode::Lines,
+            Command::LyricsBigWords => self.settings.lyric_mode = LyricMode::BigWords,
+            Command::LyricsLens => self.settings.lyric_mode = LyricMode::Lens,
             Command::Roman => {
                 self.roman = !self.roman;
                 self.settings.romanized_lyrics = self.roman;
@@ -1116,8 +1157,7 @@ impl App {
             Command::Shelf => {
                 self.switch_tab(Tab::Shelf);
                 self.expanded = true;
-                ShowWindow(self.settings_window, 0);
-                KillTimer(self.settings_window, 1);
+                crate::settings_ui::hide(self.settings_window);
             }
             Command::Updates => self.runtime.updater.check(),
             Command::AutoUpdate => {
@@ -1130,6 +1170,7 @@ impl App {
         }
         self.reconcile_pages();
         self.minimal = self.minimal_mode();
+        self.sync_desktop();
         self.settings.save();
         crate::settings_ui::sync(self.settings_window, &self.settings);
         self.wake();
@@ -1174,6 +1215,33 @@ impl App {
         let x = self.canvas.pointer_x(point.x as f32 / self.scale);
         let y = point.y as f32 / self.scale;
         self.notch_contains(x, y).then(|| self.layout_point(x, y))
+    }
+    // Playback keeps posting frames. A low-priority leave message or timer
+    // can arrive late, so also enforce the grace period on the frame clock.
+    unsafe fn reconcile_hover(&mut self, now: Instant) {
+        if !self.expanded {
+            self.hover_seen = None;
+            return;
+        }
+        let Some(mut seen) = self.hover_seen else {
+            return;
+        };
+        let busy = self.drag_active
+            || self.last_pointer.is_some()
+            || self.player_volume_drag.is_some()
+            || self.shelf_clear.is_some()
+            || self.custom_input.is_some()
+            || self.todo_input.is_some();
+        if hover_expired(&mut seen, now, busy || self.pointer_over_notch().is_some()) {
+            self.hover_seen = None;
+            self.mouse = (-1., -1.);
+            self.navigation_scroll = Default::default();
+            self.expanded = false;
+            KillTimer(self.hwnd, TIMER_COLLAPSE);
+            self.wake();
+        } else {
+            self.hover_seen = Some(seen);
+        }
     }
     unsafe fn track_pointer_leave(&self) {
         let mut track = TrackMouse {
@@ -1272,6 +1340,25 @@ impl App {
             } else {
                 self.todo_complete_anim = None;
             }
+        }
+        let mut mode_hot = [false; 2];
+        if self.expanded && !self.drag_active && matches!(self.tab, Tab::Music | Tab::Lyrics) {
+            for hit in &self.hits {
+                if hit.contains(self.mouse.0, self.mouse.1)
+                    && !self.media_button_disabled(hit.action)
+                {
+                    match (self.tab, hit.action) {
+                        (Tab::Music, Action::Tab(Tab::Lyrics))
+                        | (Tab::Lyrics, Action::Tab(Tab::Music)) => mode_hot[0] = true,
+                        (Tab::Music, Action::Desktop) => mode_hot[1] = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (fade, hot) in self.music_mode_fades.iter_mut().zip(mode_hot) {
+            fade.set(hot, now);
+            active |= fade.active(now);
         }
         let mut dock_hot = [false; 6];
         if self.expanded
@@ -3062,6 +3149,13 @@ impl App {
             self.target = next;
         }
     }
+    fn media_button_disabled(&self, action: Action) -> bool {
+        match action {
+            Action::Tab(Tab::Lyrics) => !self.media.available,
+            Action::Desktop => !self.media.supports_desktop_lyrics(),
+            _ => false,
+        }
+    }
     unsafe fn button(
         &mut self,
         s: &str,
@@ -3077,6 +3171,7 @@ impl App {
             self.mouse.0 >= x && self.mouse.0 < x + w && self.mouse.1 >= y && self.mouse.1 < y + h;
         use crate::icons::Icon;
         let icon = match action {
+            Action::Desktop => Some(Icon::Desktop),
             Action::Previous => Some(Icon::Previous),
             Action::Next => Some(Icon::Next),
             Action::Toggle => Some(if self.media.playing {
@@ -3095,13 +3190,32 @@ impl App {
             _ => None,
         };
         if let Some(icon) = icon {
+            let disabled = self.media_button_disabled(action);
             let side = match icon {
                 Icon::Lyrics => 16.,
                 Icon::Reset => 14.4,
                 Icon::ArrowLeft | Icon::ArrowRight => 11.2,
                 _ => 16.,
             };
-            if hover {
+            let mode = match icon {
+                Icon::Lyrics => Some((0, GREEN)),
+                Icon::Desktop => Some((1, MUSIC_PINK)),
+                _ => None,
+            };
+            if let Some((index, tint)) = mode {
+                let intensity = self.music_mode_fades[index].value(Instant::now());
+                if !disabled && intensity > 0. {
+                    crate::icons::mode_glow(
+                        &self.canvas,
+                        icon,
+                        x + (w - side) / 2.,
+                        y + (h - side) / 2.,
+                        side,
+                        tint,
+                        intensity,
+                    );
+                }
+            } else if hover {
                 crate::icons::glow(
                     &self.canvas,
                     icon,
@@ -3116,7 +3230,13 @@ impl App {
                 x + (w - side) / 2.,
                 y + (h - side) / 2.,
                 side,
-                if matches!(action, Action::TimerToggle) {
+                if disabled {
+                    0x4dffffff
+                } else if matches!(icon, Icon::Desktop) && self.settings.desktop_lyrics.enabled {
+                    MUSIC_PINK
+                } else if matches!(icon, Icon::Lyrics) && self.tab == Tab::Lyrics {
+                    GREEN
+                } else if matches!(action, Action::TimerToggle) {
                     RED
                 } else if matches!(action, Action::Navigate(_)) && !hover {
                     DIM
@@ -4500,16 +4620,32 @@ impl App {
             action: Action::Seek,
         });
         let controls_y = if lyrics { 99. } else { 93. };
+        // Align the glyph's first stroke with the cover and elapsed time.
+        // The 24-unit target includes 4 units of padding and 1 inside the icon.
+        let lyrics_x = x - 5.;
+        let control_size = 24.;
         self.button(
             "♬",
-            if lyrics { left + 12. } else { x },
+            lyrics_x,
             controls_y,
-            if lyrics { 51. } else { 36. },
-            24.,
+            control_size,
+            control_size,
             21.,
             Action::Tab(if lyrics { Tab::Music } else { Tab::Lyrics }),
             true,
         );
+        if !lyrics {
+            self.button(
+                "",
+                lyrics_x + control_size,
+                controls_y,
+                control_size,
+                control_size,
+                16.,
+                Action::Desktop,
+                true,
+            );
+        }
         let mid = left + if lyrics { 139.5 } else { 218. };
         self.button(
             "◀◀",
@@ -4619,6 +4755,22 @@ impl App {
                     DIM,
                     true,
                 );
+            } else if matches!(
+                self.settings.lyric_mode,
+                LyricMode::BigWords | LyricMode::Lens
+            ) {
+                let width = w - 300.;
+                let lens = self.settings.lyric_mode == LyricMode::Lens;
+                self.canvas.word_lyrics(
+                    &self.lines,
+                    self.roman,
+                    pos,
+                    self.media.playing,
+                    lens,
+                    lx,
+                    65.5,
+                    width,
+                );
             } else {
                 let visual = self
                     .lyric_scroll
@@ -4674,11 +4826,7 @@ impl App {
                     let distance = (i as f32 - visual).abs();
                     let edge = ((1.5 - distance) * 2.).clamp(0., 1.);
                     let emphasis = (1. - distance).clamp(0., 1.);
-                    let text = if self.roman && !l.roman.is_empty() {
-                        &l.roman
-                    } else {
-                        &l.text
-                    };
+                    let (text, words) = l.display(self.roman);
                     let size = self.wrapped_lyric_size(
                         text,
                         w - 300.,
@@ -4691,7 +4839,11 @@ impl App {
                         .begin_page((0.65 + 0.35 * emphasis) * edge, 0., 0., 1., 0., 0.);
                     self.canvas.lyric_text(
                         text,
-                        &[],
+                        if i as usize == current && self.settings.lyric_mode == LyricMode::Lines {
+                            words
+                        } else {
+                            &[]
+                        },
                         pos,
                         lx,
                         y,
@@ -6646,7 +6798,7 @@ impl App {
                 if new {
                     self.lyric_scroll = None;
                     self.lines.clear();
-                    self.lyric_status = "Finding synced lyrics…".into();
+                    self.lyric_status = LOOKING_UP.into();
                     if m.available {
                         self.lookup.start(m.clone(), self.sender.clone());
                     } else {
@@ -6654,6 +6806,10 @@ impl App {
                     }
                 }
                 self.media = m;
+                if !self.media.available && self.tab == Tab::Lyrics {
+                    self.switch_tab(Tab::Music);
+                }
+                self.sync_desktop();
             }
             Event::Lyrics {
                 key,
@@ -6664,8 +6820,10 @@ impl App {
                 if key == self.media.key {
                     self.lyric_scroll = None;
                     self.lines = lines;
+                    crate::lyrics::prepare_words(&mut self.lines, self.media.duration);
                     self.label = label;
-                    self.lyric_status = status
+                    self.lyric_status = status;
+                    self.sync_desktop();
                 }
             }
             Event::Volume {
@@ -6813,11 +6971,23 @@ impl App {
             self.open_preferences();
             return;
         }
+        // Consume disabled clicks before click-to-open mode can close the notch.
+        if self.media_button_disabled(action) {
+            return;
+        }
         if !matches!(action, Action::Custom | Action::TimerToggle) {
             self.custom_input = None;
         }
         match action {
             Action::Settings => unreachable!(),
+            Action::Desktop => {
+                self.expanded = false;
+                self.hover_seen = None;
+                self.mouse = (-1., -1.);
+                KillTimer(self.hwnd, TIMER_COLLAPSE);
+                self.preference_command(crate::settings_ui::Command::DesktopEnabled, 0);
+                return;
+            }
             Action::PlayerVolume => {
                 if let Some(hit) = self
                     .hits
@@ -7130,6 +7300,31 @@ impl App {
             self.wake();
         }
     }
+    unsafe fn sync_desktop(&mut self) {
+        let floating = self.floating_style();
+        let notch = crate::gpu::desktop::GlowNotch {
+            center: self.x as f32 + 308.5 * self.scale,
+            half_width: self.width * 0.5 * self.scale,
+            bottom: self.floating_top_offset() as f32 + self.height * self.scale,
+            radius: crate::visual_effects::notch_corner(self.height).min(self.width * 0.5)
+                * self.scale,
+            shoulder: if floating {
+                0.
+            } else {
+                crate::visual_effects::notch_shoulder(self.height) * self.scale
+            },
+        };
+        self.desktop.sync(
+            self.hwnd,
+            self.settings.desktop_lyrics,
+            &self.media,
+            &self.lines,
+            self.roman,
+            self.game_hidden,
+            notch,
+        );
+        self.frame_clock.desktop(self.desktop.needs_frame);
+    }
     unsafe fn tick(&mut self) {
         use chrono::Timelike;
         let now_dt = chrono::Local::now();
@@ -7368,11 +7563,11 @@ impl App {
         self.wake();
     }
     unsafe fn frame(&mut self) {
-        self.frame_clock.received();
         if !self.animation {
             return;
         }
         let now = Instant::now();
+        self.reconcile_hover(now);
         self.update_lyric_scroll(now);
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -7414,6 +7609,9 @@ impl App {
         } else {
             self.page_motion = None;
         }
+        let follow_notch = self.transition.is_some()
+            && self.settings.desktop_lyrics.enabled
+            && self.settings.desktop_lyrics.glow;
         if let Some(transition) = &self.transition {
             let (value, active) = transition.value(now);
             self.width = value.0;
@@ -7432,7 +7630,26 @@ impl App {
                 l.shown = l.percent as f32;
             }
         }
-        self.paint();
+        // The compact equalizer has no interactive motion. Keep transitions and
+        // expanded lyrics on the compositor clock, independent of desktop rendering.
+        let compact = !self.expanded
+            && !moving
+            && self.media.playing
+            && self.tab != Tab::Lyrics
+            && self.level.is_none()
+            && self.notice.is_none()
+            && !self.mascot_animating(now);
+        if !compact
+            || self
+                .compact_frame
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(30))
+        {
+            self.paint();
+            self.compact_frame = compact.then_some(now);
+        }
+        if follow_notch && !self.desktop.needs_frame {
+            self.sync_desktop();
+        }
         if self.diagnostics && self.draw_times.len() < 18000 {
             self.draw_times.push(now.elapsed().as_secs_f64() * 1000.);
         }
@@ -7667,6 +7884,19 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
         return 0;
     }
     match msg {
+        crate::desktop_lyrics::PLAYER_MESSAGE => {
+            use crate::desktop_lyrics::PlayerAction;
+            match app.desktop.command(w, l, &app.media) {
+                Some(PlayerAction::Media(command)) => {
+                    let _ = app.runtime.media.send(command);
+                }
+                Some(PlayerAction::Exit) if app.settings.desktop_lyrics.enabled => {
+                    app.preference_command(crate::settings_ui::Command::DesktopEnabled, 0);
+                }
+                _ => app.sync_desktop(),
+            }
+            0
+        }
         crate::settings_ui::WM_SETTINGS => {
             if let Some(command) = crate::settings_ui::Command::parse(w) {
                 app.preference_command(command, l);
@@ -7674,7 +7904,11 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
             0
         }
         crate::frame_clock::WM_FRAME => {
+            let desktop = app.desktop.needs_frame;
             app.frame();
+            if desktop {
+                app.sync_desktop();
+            }
             0
         }
         0x7e => {
@@ -7805,7 +8039,11 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
         }
         WM_TIMER => {
             match w {
-                TIMER_CLOCK => app.tick(),
+                TIMER_CLOCK => {
+                    app.reconcile_hover(Instant::now());
+                    app.tick();
+                    app.sync_desktop();
+                }
                 TIMER_ANIMATION => app.frame(),
                 TIMER_COLLAPSE => {
                     KillTimer(hwnd, w);
@@ -7851,6 +8089,7 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
                 ((l >> 16) as i16) as f32 / app.scale,
             );
             app.mouse = (x, y);
+            app.hover_seen = Some(Instant::now());
             if let Some(hit) = app.player_volume_drag {
                 KillTimer(hwnd, TIMER_COLLAPSE);
                 app.set_player_volume_at(hit, x);
@@ -7888,6 +8127,10 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
             };
             TrackMouseEvent(&mut track);
             if !app.expanded
+                && !app
+                    .transition
+                    .as_ref()
+                    .is_some_and(|motion| !motion.growing)
                 && !click_to_open(app.settings.appearance.open_mode, app.browser_active)
                 && app.level.is_none()
                 && app.notice.is_none()
@@ -7912,7 +8155,7 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
             app.mouse = (-1., -1.);
             app.navigation_scroll = Default::default();
             if app.player_volume_drag.is_none() && app.todo_input.is_none() {
-                SetTimer(hwnd, TIMER_COLLAPSE, 700, null());
+                SetTimer(hwnd, TIMER_COLLAPSE, HOVER_GRACE_MS, null());
             }
             app.wake();
             0
@@ -7924,6 +8167,7 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
                 });
             }
             app.last_pointer = None;
+            app.settings_press = None;
             app.wake();
             0
         }
@@ -7932,11 +8176,20 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
                 app.canvas.pointer_x((l as i16) as f32 / app.scale),
                 ((l >> 16) as i16) as f32 / app.scale,
             );
+            // Remember the visible gear even if the dock moves between down and up.
+            app.settings_press = app
+                .hits
+                .iter()
+                .rev()
+                .find(|h| h.contains(x, y))
+                .filter(|h| matches!(h.action, Action::Settings))
+                .map(|_| (x, y));
             if let Some(hit) = app
                 .hits
                 .iter()
                 .rev()
-                .find(|h| matches!(h.action, Action::PlayerVolume) && h.contains(x, y))
+                .find(|h| h.contains(x, y))
+                .filter(|h| matches!(h.action, Action::PlayerVolume))
                 .copied()
             {
                 app.player_volume_drag = Some(hit);
@@ -7951,6 +8204,7 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
             0
         }
         WM_LBUTTONUP => {
+            let gear = app.settings_press.take();
             ReleaseCapture();
             let physical_x = app.canvas.pointer_x((l as i16) as f32 / app.scale);
             let physical_y = ((l >> 16) as i16) as f32 / app.scale;
@@ -7964,6 +8218,13 @@ unsafe extern "system" fn proc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isiz
                 if !app.notch_contains(physical_x, physical_y) {
                     SetTimer(hwnd, TIMER_COLLAPSE, 700, null());
                 }
+                return 0;
+            }
+            if app.expanded
+                && gear.is_some_and(|(a, b)| (x - a).abs() <= 12. && (y - b).abs() <= 12.)
+            {
+                app.last_pointer = None;
+                app.open_preferences();
                 return 0;
             }
             if let Some((sx, sy)) = app.last_pointer.take() {
@@ -8114,6 +8375,12 @@ pub fn run() -> Result<(), String> {
     unsafe {
         OleInitialize(null());
         SetProcessDpiAwarenessContext(-4);
+        #[cfg(not(feature = "production"))]
+        if std::env::args().any(|a| a == "--capture-desktop-lyrics") {
+            let result = crate::desktop_lyrics::capture();
+            OleUninitialize();
+            return result;
+        }
         let mutex = CreateMutexW(null(), 0, wide(mutex_name()).as_ptr());
         if GetLastError() == 183 {
             if mutex != 0 {
@@ -8217,6 +8484,7 @@ pub fn run() -> Result<(), String> {
             x,
             settings,
             media: Media::default(),
+            desktop: Default::default(),
             runtime,
             rx,
             sender,
@@ -8241,6 +8509,7 @@ pub fn run() -> Result<(), String> {
             nav_fades: Default::default(),
             bottom_nav: crate::visual_effects::Presence::settled(false),
             bottom_nav_fades: Default::default(),
+            music_mode_fades: Default::default(),
             bottom_nav_open: false,
             settings_window: 0,
             navigation_scroll: Default::default(),
@@ -8251,9 +8520,11 @@ pub fn run() -> Result<(), String> {
             shelf_clear: None,
             shelf_clear_hover: Default::default(),
             drag_active: false,
+            hover_seen: None,
             hits: vec![],
             mouse: (-1., -1.),
             last_pointer: None,
+            settings_press: None,
             mouse_idle: Default::default(),
             eyes_sleep: Default::default(),
             eyes_bored: Default::default(),
@@ -8290,6 +8561,7 @@ pub fn run() -> Result<(), String> {
             animation: false,
             frame_clock: crate::frame_clock::FrameClock::new(hwnd),
             last_frame: Instant::now(),
+            compact_frame: None,
             frame_times: vec![],
             draw_times: vec![],
             custom_input: None,
@@ -8431,6 +8703,126 @@ pub fn run() -> Result<(), String> {
                 DestroyWindow(hwnd);
             }
         }
+        if !cfg!(feature = "production") && args.iter().any(|a| a == "--capture-lyrics") {
+            let directory = std::env::current_dir().unwrap().join("captures-lyrics");
+            std::fs::create_dir_all(&directory).unwrap();
+            app.game_hidden = false;
+            app.expanded = true;
+            app.tab = Tab::Lyrics;
+            app.width = 545.;
+            app.height = 135.;
+            app.media.title = "After the Rain".into();
+            app.media.artist = "Kien".into();
+            app.media.duration = 180.;
+            app.media.position = 12.3;
+            app.media.playing = false;
+            app.media.available = true;
+            app.lines = [
+                ("The city wakes", 5.),
+                ("We follow silver clouds", 10.),
+                ("Across the morning sky", 14.),
+            ]
+            .into_iter()
+            .map(|(text, at)| Line {
+                text: text.into(),
+                at,
+                ..Default::default()
+            })
+            .collect();
+            crate::lyrics::prepare_words(&mut app.lines, 180.);
+            let saved = app.settings.lyric_mode;
+            for mode in [
+                LyricMode::Static,
+                LyricMode::Lines,
+                LyricMode::BigWords,
+                LyricMode::Lens,
+            ] {
+                app.settings.lyric_mode = mode;
+                app.media.position = 12.3;
+                let path = directory.join(format!("{mode:?}.png"));
+                app.canvas.capture_next(&path);
+                app.paint();
+                assert!(!app
+                    .hits
+                    .iter()
+                    .any(|hit| matches!(hit.action, Action::Desktop)));
+                app.canvas.save(&path);
+                if matches!(mode, LyricMode::Lens | LyricMode::BigWords) {
+                    for (label, time) in [("Slide", 12.015), ("Next", 14.4)] {
+                        app.media.position = time;
+                        let path = directory.join(format!("{mode:?}-{label}.png"));
+                        app.canvas.capture_next(&path);
+                        app.paint();
+                        app.canvas.save(&path);
+                    }
+                }
+            }
+            app.settings.lyric_mode = saved;
+            app.tab = Tab::Music;
+            app.width = 436.;
+            app.mouse = ((617. - app.width) / 2. + 63., 105.);
+            let saved_desktop = app.settings.desktop_lyrics.enabled;
+            let saved_video = app.media.video;
+            let hover = app.mouse;
+            for (label, video, enabled, hovered) in [
+                ("Off", false, false, false),
+                ("On", false, true, false),
+                ("Audio", false, false, true),
+                ("OnHover", false, true, true),
+                ("Video", true, true, true),
+            ] {
+                app.media.video = video;
+                app.settings.desktop_lyrics.enabled = enabled;
+                app.mouse = if hovered { hover } else { (-1., -1.) };
+                app.update_effects(Instant::now() - Duration::from_millis(200));
+                let path = directory.join(format!("Desktop-{label}.png"));
+                app.canvas.capture_next(&path);
+                app.paint();
+                assert!(app
+                    .hits
+                    .iter()
+                    .any(|hit| matches!(hit.action, Action::Desktop)));
+                app.canvas.save(&path);
+                if video {
+                    assert!(app
+                        .hits
+                        .iter()
+                        .any(|hit| matches!(hit.action, Action::Desktop)
+                            && hit.contains(app.mouse.0, app.mouse.1)));
+                    let enabled = app.settings.desktop_lyrics.enabled;
+                    app.activate(Action::Desktop, 0.);
+                    assert!(app.expanded && app.settings.desktop_lyrics.enabled == enabled);
+                }
+            }
+            app.media.video = false;
+            app.mouse = (hover.0 - 24., hover.1);
+            app.update_effects(Instant::now() - Duration::from_millis(200));
+            let path = directory.join("Lyrics-Hover.png");
+            app.canvas.capture_next(&path);
+            app.paint();
+            app.canvas.save(&path);
+            app.media.available = false;
+            // Keep the cursor over Lyrics as the session disappears.
+            assert!(app
+                .hits
+                .iter()
+                .any(|hit| matches!(hit.action, Action::Tab(Tab::Lyrics))
+                    && hit.contains(app.mouse.0, app.mouse.1)));
+            app.activate(Action::Tab(Tab::Lyrics), 0.);
+            assert!(app.expanded && app.tab == Tab::Music);
+            app.update_effects(Instant::now() - Duration::from_millis(200));
+            let path = directory.join("Desktop-Idle.png");
+            app.canvas.capture_next(&path);
+            app.paint();
+            app.canvas.save(&path);
+            assert_eq!(app.music_mode_fades[0].value(Instant::now()), 0.);
+            app.media.available = true;
+            app.activate(Action::Tab(Tab::Lyrics), 0.);
+            assert!(app.tab == Tab::Lyrics);
+            app.media.video = saved_video;
+            app.settings.desktop_lyrics.enabled = saved_desktop;
+            DestroyWindow(hwnd);
+        }
         if let Some(i) = args.iter().position(|a| a == "--capture") {
             let directory = args
                 .get(i + 1)
@@ -8491,6 +8883,19 @@ pub fn run() -> Result<(), String> {
 }
 #[cfg(test)]
 mod animation_tests {
+    #[test]
+    fn playback_hover_recovers_from_missed_leave_and_resets_on_return() {
+        let start = std::time::Instant::now();
+        let mut seen = start;
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        for ms in (0..700).step_by(16) {
+            assert!(!super::hover_expired(&mut seen, at(ms), false));
+        }
+        assert!(!super::hover_expired(&mut seen, at(699), true));
+        assert!(!super::hover_expired(&mut seen, at(1100), false));
+        assert!(super::hover_expired(&mut seen, at(1399), false));
+    }
+
     use super::*;
 
     #[test]
@@ -8583,6 +8988,17 @@ mod animation_tests {
             let mapped = content_point(visible, FLOATING_CONTENT_SCALE, center.1);
             assert!((mapped.0 - x).abs() < 0.001);
             assert!((mapped.1 - y).abs() < 0.001);
+        }
+    }
+    #[test]
+    fn gear_accepts_first_click_during_reveal() {
+        use super::{dock_hit, Action};
+        assert!(dock_hit(380., None, 0.).is_none());
+        for t in [0.1, 0.35, 0.55, 1.] {
+            let gear = dock_hit(380., None, t).unwrap();
+            assert!(matches!(gear.action, Action::Settings));
+            assert!(gear.contains(395., 130. + 5. * (1. - t)));
+            assert!(!gear.contains(372., 130.));
         }
     }
     #[test]
@@ -9069,3 +9485,5 @@ mod animation_tests {
         assert_eq!(shelf, vec!["C:\\b.txt"]);
     }
 }
+
+const LOOKING_UP: &str = "Finding synced lyrics…";
